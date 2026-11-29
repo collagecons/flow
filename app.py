@@ -6,7 +6,7 @@
 #  - Same root/expiry bucket always lives on ONE websocket (fixed layout)
 #  - Option strikes are re-centred when ATM moves > REBAL_THRESHOLD strikes
 #  - Uploads exact SQL (history_buckets_fyers INSERTs), per websocket, per batch
-#  - Two sessions: morning (09:15-12:34) and afternoon (12:35-15:31), hand-off
+#  - Two sessions: morning (09:14-12:34) and afternoon (12:35-15:46), hand-off
 #    through a tiny marker file in the HF dataset.  Read CONTEXT.txt first.
 #  SESSION env: morning | afternoon | check (login + universe + 30s of ticks,
 #  nothing uploaded)
@@ -53,8 +53,8 @@ STK_ATM_N = int(env("STK_ATM_N", "10"))              # stock options: ATM +/- N 
 IDX_ATM_N = int(env("IDX_ATM_N", "40"))              # index options: ATM +/- N strikes
 TOP_N = {"NIFTY50": 10, "BANKNIFTY": 7, "SENSEX": 10}
 
-# first recorded minute, last recorded minute (IST).  Last minute label 15:31 = 15:31:00-15:31:50
-WINDOWS = {"morning": ((9, 15), (12, 34)), "afternoon": ((12, 35), (15, 31)), "check": ((0, 0), (23, 59))}
+# first recorded minute, last recorded minute (IST).  Last minute label 15:46 = 15:46:00-15:46:50
+WINDOWS = {"morning": ((9, 14), (12, 34)), "afternoon": ((12, 35), (15, 46)), "check": ((0, 0), (23, 59))}
 HANDOFF_DEADLINE = (12, 35, 20)                      # afternoon proceeds anyway after this
 
 ANGEL_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
@@ -79,9 +79,13 @@ def wait_until(dt):
     return False
 
 
+def market_close_hm():
+    return (15, 45)
+
+
 def market_open():
     n = now_ist()
-    return at(9, 15) <= n <= at(15, 30)
+    return at(9, 15) <= n <= at(*market_close_hm())
 
 
 # ==========================================================================
@@ -948,7 +952,7 @@ def record_loop():
 
         if (SESSION == "morning" and m.hour == 9 and m.minute == 19 and TICKS["n"] == base_ticks
                 and FEEDS and all(f.alive for f in FEEDS)):
-            log("No new ticks between 09:15 and 09:19 -> market holiday. Writing holiday marker and exiting.")
+            log("No new ticks between 09:14 and 09:19 -> market holiday. Writing holiday marker and exiting.")
             BUF.clear()
             if hf_enabled():
                 try:
