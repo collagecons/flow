@@ -1,0 +1,48 @@
+# Put this file at:  .github/workflows/afternoon.yml
+# Triggered by the webhook at 12:28 IST (Mon-Fri). Builds the universe early, waits for the
+# morning runner's hand-off marker, then records 12:35 -> 15:31.
+name: afternoon-recorder
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: recorder-afternoon
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run recorder
+        env:
+          SESSION: afternoon
+          TZ: Asia/Kolkata
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ vars.HF_REPO_ID }}
+          HOLIDAYS: ${{ vars.HOLIDAYS }}
+        run: python -u app.py
+
+      - name: Save local copy of SQL files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-afternoon-${{ github.run_id }}
+          path: out/
+          retention-days: 3
+          if-no-files-found: ignore
