@@ -930,6 +930,7 @@ def record_loop():
     date_str = m.strftime("%Y-%m-%d")
     log(f"Recording {m:%H:%M} -> {last_dt:%H:%M} ({SESSION}).")
     RECORDING.set()
+    base_ticks = TICKS["n"]          # subscribe snapshots arrive even on holidays; only NEW ticks prove a live market
     first = True
     while m <= last_dt and not STOP_EVENT.is_set():
         slot_storage = record_minute(m)
@@ -945,9 +946,9 @@ def record_loop():
         log(f"minute {m:%H:%M} saved: {n} bucket rows | ticks so far {TICKS['n']}")
         is_last = m == last_dt
 
-        if (SESSION == "morning" and m.hour == 9 and m.minute == 19 and TICKS["n"] == 0
+        if (SESSION == "morning" and m.hour == 9 and m.minute == 19 and TICKS["n"] == base_ticks
                 and FEEDS and all(f.alive for f in FEEDS)):
-            log("No ticks at all by 09:19 -> market holiday. Writing holiday marker and exiting.")
+            log("No new ticks between 09:15 and 09:19 -> market holiday. Writing holiday marker and exiting.")
             BUF.clear()
             if hf_enabled():
                 try:
