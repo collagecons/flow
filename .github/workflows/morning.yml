@@ -1,0 +1,54 @@
+# Put this file at:  .github/workflows/morning.yml
+# Triggered by the webhook at 09:05 IST (Mon-Fri). Records 09:15 -> 12:34, then releases the websockets.
+name: morning-recorder
+
+on:
+  workflow_dispatch:
+    inputs:
+      session:
+        description: "morning = real run | check = login + universe + 30s of ticks, uploads nothing"
+        default: "morning"
+        type: choice
+        options: [morning, check]
+
+concurrency:
+  group: recorder-morning
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run recorder
+        env:
+          SESSION: ${{ github.event.inputs.session || 'morning' }}
+          TZ: Asia/Kolkata
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ vars.HF_REPO_ID }}
+          HOLIDAYS: ${{ vars.HOLIDAYS }}
+        run: python -u app.py
+
+      # Safety net: a local copy of every SQL file (kept 3 days) in case a Hugging Face commit failed.
+      - name: Save local copy of SQL files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-morning-${{ github.run_id }}
+          path: out/
+          retention-days: 3
+          if-no-files-found: ignore
