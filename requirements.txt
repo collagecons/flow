@@ -1,0 +1,8 @@
+requests
+pandas
+lxml
+smartapi-python
+pyotp
+logzero
+websocket-client
+huggingface_hub
