@@ -1,2080 +1,1072 @@
-import pandas as pd
-import uvicorn
-import json
-import time
-import os
-import hmac
-import hashlib
-import threading
-import bisect
-import io
+#!/usr/bin/env python3
+# ==========================================================================
+#  ANGEL ONE 1-MIN RECORDER  ->  HUGGING FACE DATASET   (GitHub Actions)
+#  - Auto login: client code + PIN + TOTP secret (no Supabase, no manual token)
+#  - 3 SmartWebSocketV2 connections (max 1000 tokens each, never exceeded)
+#  - Same root/expiry bucket always lives on ONE websocket (fixed layout)
+#  - Option strikes are re-centred when ATM moves > REBAL_THRESHOLD strikes
+#  - Uploads exact SQL (history_buckets_fyers INSERTs), per websocket, per batch
+#  - Two sessions: morning (09:14-12:34) and afternoon (12:35-15:46), hand-off
+#    through a tiny marker file in the HF dataset.  Read CONTEXT.txt first.
+#  SESSION env: morning | afternoon | check (login + universe + 30s of ticks,
+#  nothing uploaded)
+# ==========================================================================
+import os, sys, io, re, json, time, gzip, signal, queue, bisect, threading
+from datetime import datetime, timedelta, timezone
+
 import requests
-from collections import defaultdict
-from datetime import datetime, timezone, timedelta
-from contextlib import asynccontextmanager
-from typing import List
-
-from fastapi import FastAPI, BackgroundTasks, Query, Body, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-import upstox_client
-
-# ==========================================================================
-# 1. CONFIGURATION & HARDCODED ANALYTICS TOKEN
-# ==========================================================================
-UPSTOX_ANALYTICS_TOKEN = "eyJ0eXAiOiJKV1QiLCJrZXlfaWQiOiJza192MS4wIiwiYWxnIjoiSFMyNTYifQ.eyJzdWIiOiIxNjgwNzIiLCJqdGkiOiI2YjBkYmUzYzdmZmJhNzIyNWFkMzFhMDUiLCJpc011bHRpQ2xpZW50IjpmYWxzZSwiaXNQbHVzUGxhbiI6dHJ1ZSwiaXNFeHRlbmRlZCI6dHJ1ZSwiaWF0IjoxNzk2MDYyNzgwLCJpc3MiOiJ1ZGFwaS1nYXRld2F5LXNlcnZpY2UiLCJleHAiOjE4Mjc2MTIwMDB9.kKkEDlQpftblj8dnlA8TYeQbxWzBS1t8xp3ES5a5cAo"
-
-AUTH_USER = "Ashish"
-AUTH_PIN = "99999"
-COOKIE_SECRET = hashlib.sha256(f"{AUTH_USER}:{AUTH_PIN}:prochain".encode()).hexdigest()
+import pandas as pd
+from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_FILE = "upstox_master_cache.json"
+STOP_EVENT = threading.Event()
 
-# ==========================================================================
-# 2. REALTIME WEBSOCKET & MASTER DATA STATE
-# ==========================================================================
-STATE_MEMORY = defaultdict(lambda: {"ltp": 0.0, "cp": 0.0, "oi": 0.0, "vol": 0.0, "tbq": 0.0, "tsq": 0.0})
-SUBSCRIBED_KEYS = set()
-LAST_TOUCH = {}
-WS_LOCK = threading.Lock()
 
-STREAMER = None
-STREAMER_CONNECTED = False
-WS_LAST_DOWN = 0.0
-WS_LAST_MSG = 0.0
+def now_ist():
+    return datetime.now(IST)
 
-MASTER_DB = {}
-SEARCH_INDEX = []
-MASTER_VER = 0
-SYSTEM_STATUS = {"ready": False, "message": "Booting..."}
-UPDATE_LOCK = threading.Lock()
 
-INDEX_MAP = {
-    "NIFTY": "NSE_INDEX|Nifty 50",
-    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
-    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
-    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
-    "SENSEX": "BSE_INDEX|SENSEX",
-    "BANKEX": "BSE_INDEX|BANKEX",
-    "SENSEX50": "BSE_INDEX|SENSEX50",
-}
+def log(msg):
+    print(f"[{now_ist():%H:%M:%S}] {msg}", flush=True)
+
+
+def env(name, default=""):
+    return (os.getenv(name) or default).strip()
 
 
 # ==========================================================================
-# 3. AUTH HELPERS
+# 1. CONFIG (all secrets come from GitHub Actions secrets / variables)
 # ==========================================================================
-def _make_session_token(user: str) -> str:
-    sig = hmac.new(COOKIE_SECRET.encode(), user.encode(), hashlib.sha256).hexdigest()
-    return f"{user}.{sig}"
+SESSION = env("SESSION", "morning").lower()          # morning | afternoon | check
+API_KEY = env("ANGEL_API_KEY")
+CLIENT_CODE = env("ANGEL_CLIENT_CODE")
+PIN = env("ANGEL_PIN")
+TOTP_SECRET = env("ANGEL_TOTP_SECRET").replace(" ", "")
+HF_TOKEN = env("HF_TOKEN")
+HF_REPO_ID = env("HF_REPO_ID")                       # e.g. "yourname/angel-1min"
+
+BATCH_MIN = max(1, int(env("BATCH_MINUTES", "5")))   # minutes per uploaded file
+GZIP_UPLOAD = env("GZIP_UPLOAD", "0") == "1"
+HOLIDAYS = {x.strip() for x in env("HOLIDAYS").split(",") if x.strip()}   # YYYY-MM-DD,...
+REBAL_THRESHOLD = int(env("REBAL_THRESHOLD", "2"))   # re-centre when ATM moved MORE than this many strikes
+STK_ATM_N = int(env("STK_ATM_N", "10"))              # stock options: ATM +/- N strikes
+IDX_ATM_N = int(env("IDX_ATM_N", "40"))              # index options: ATM +/- N strikes
+TOP_N = {"NIFTY50": 10, "BANKNIFTY": 7, "SENSEX": 10}
+
+# first recorded minute, last recorded minute (IST).  Last minute label 15:46 = 15:46:00-15:46:50
+WINDOWS = {"morning": ((9, 14), (12, 34)), "afternoon": ((12, 35), (15, 46)), "check": ((0, 0), (23, 59))}
+HANDOFF_DEADLINE = (12, 35, 20)                      # afternoon proceeds anyway after this
+
+ANGEL_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
+ANGEL_QUOTE_URL = "https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/"
+ANGEL_MAX_CONN = 3
+ANGEL_PER_CONN = 1000
+HDR = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+TABLE_MAIN = "history_buckets_fyers"
+OUT_DIR = "out"                                      # local copy of every file (uploaded as workflow artifact)
 
 
-def _verify_session(request: Request):
-    raw = request.cookies.get("session_id", "")
-    if "." not in raw:
-        return None
-    user, sig = raw.rsplit(".", 1)
-    if user != AUTH_USER:
-        return None
-    expected = hmac.new(COOKIE_SECRET.encode(), user.encode(), hashlib.sha256).hexdigest()
-    return user if hmac.compare_digest(sig, expected) else None
+def at(h, m, s=0):
+    return now_ist().replace(hour=h, minute=m, second=s, microsecond=0)
+
+
+def wait_until(dt):
+    while not STOP_EVENT.is_set():
+        rem = (dt - now_ist()).total_seconds()
+        if rem <= 0:
+            return True
+        STOP_EVENT.wait(min(rem, 1.0))
+    return False
+
+
+def market_close_hm():
+    return (15, 45)
+
+
+def market_open():
+    n = now_ist()
+    return at(9, 15) <= n <= at(*market_close_hm())
 
 
 # ==========================================================================
-# 4. UPSTOX WEBSOCKET V3 STREAMER
+# 2. SHARED STATE
 # ==========================================================================
-def _extract_full_feed(ff):
-    out = {"ltp": 0.0, "cp": 0.0, "oi": 0.0, "vol": 0.0, "tbq": 0.0, "tsq": 0.0}
-    if not ff:
-        return out
+CREDS = {}
+BUCKET_SPECS = []        # [{root, exchange, expiry, instruments{key:sym}, prio, ws, opt{...}}]
+ALL_KEYS = {}            # key "exchType|token" -> subscription mode
+STATE_MEMORY = {}        # key -> {ltp, vol, oi, tbq, tsq, src, t}
+STATE_LOCK = threading.Lock()
+FEEDS = []
+TICKS = {"n": 0}
+RECORDING = threading.Event()
 
-    node = ff.get("marketFF") or ff.get("indexFF") or ff
-    ltpc = node.get("ltpc") or {}
 
+# ==========================================================================
+# 3. HUGGING FACE HELPERS
+# ==========================================================================
+_HF = {"api": None}
+
+
+def hf_api():
+    if _HF["api"] is None:
+        from huggingface_hub import HfApi
+        _HF["api"] = HfApi(token=HF_TOKEN)
+    return _HF["api"]
+
+
+def hf_enabled():
+    return SESSION != "check" and bool(HF_TOKEN and HF_REPO_ID)
+
+
+def hf_exists(path):
     try:
-        out["ltp"] = float(ltpc.get("ltp", node.get("ltp", 0)) or 0)
-        out["cp"] = float(ltpc.get("cp", node.get("cp", 0)) or 0)
-        out["oi"] = float(node.get("oi", 0) or 0)
-        out["vol"] = float(node.get("vtt", node.get("volume", 0)) or 0)
-        out["tbq"] = float(node.get("tbq", node.get("totalBuyQuantity", 0)) or 0)
-        out["tsq"] = float(node.get("tsq", node.get("totalSellQuantity", 0)) or 0)
+        return bool(hf_api().file_exists(repo_id=HF_REPO_ID, filename=path, repo_type="dataset"))
     except Exception:
-        pass
-    return out
+        return False
 
 
-def _on_ws_message(message):
-    global WS_LAST_MSG
+def hf_put_bytes(path, data, msg):
+    hf_api().upload_file(path_or_fileobj=data, path_in_repo=path, repo_id=HF_REPO_ID,
+                         repo_type="dataset", commit_message=msg)
+
+
+def hf_get_json(path):
     try:
-        data = message if isinstance(message, dict) else json.loads(message)
-        feeds = data.get("feeds", {})
-        if feeds:
-            WS_LAST_MSG = time.time()
-        for key, payload in feeds.items():
-            ff = payload.get("ff") or payload.get("fullFeed") or payload
-            STATE_MEMORY[key] = _extract_full_feed(ff)
+        from huggingface_hub import hf_hub_download
+        p = hf_hub_download(repo_id=HF_REPO_ID, filename=path, repo_type="dataset",
+                            token=HF_TOKEN, force_download=True)
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
-        pass
+        return None
 
 
-def _on_ws_open():
-    global STREAMER_CONNECTED
-    STREAMER_CONNECTED = True
-    print("[WS] Upstox realtime feed connected.")
+UPLOAD_Q = queue.Queue()
 
 
-def _on_ws_close():
-    global STREAMER_CONNECTED, WS_LAST_DOWN
-    STREAMER_CONNECTED = False
-    WS_LAST_DOWN = time.time()
-    print("[WS] Upstox realtime feed closed.")
-
-
-def _on_ws_error(err):
-    global WS_LAST_DOWN
-    WS_LAST_DOWN = time.time()
-    print(f"[WS] error: {err}")
-
-
-def _stop_streamer_locked():
-    global STREAMER, STREAMER_CONNECTED
-    STREAMER_CONNECTED = False
-    if STREAMER is not None:
-        try:
-            STREAMER.disconnect()
-        except Exception:
-            pass
-        STREAMER = None
-
-
-def start_streamer(keys=None):
-    global STREAMER, SUBSCRIBED_KEYS, STREAMER_CONNECTED, WS_LAST_DOWN
-    with WS_LOCK:
-        try:
-            _stop_streamer_locked()
-            configuration = upstox_client.Configuration()
-            configuration.access_token = UPSTOX_ANALYTICS_TOKEN.strip()
-            api_client = upstox_client.ApiClient(configuration)
-
-            init_keys = list(keys if keys is not None else SUBSCRIBED_KEYS)
-            streamer = upstox_client.MarketDataStreamerV3(
-                api_client,
-                init_keys,
-                "full",
-            )
-            streamer.on("open", _on_ws_open)
-            streamer.on("message", _on_ws_message)
-            streamer.on("close", _on_ws_close)
-            streamer.on("error", _on_ws_error)
-
-            WS_LAST_DOWN = time.time()
-            threading.Thread(target=streamer.connect, daemon=True).start()
-
-            STREAMER = streamer
-            if keys is not None:
-                SUBSCRIBED_KEYS = set(keys)
-            print(f"[WS] Streamer started with {len(init_keys)} symbols.")
-        except Exception as e:
-            print(f"[WS] start_streamer error: {e}")
-
-
-def ensure_subscribed(keys):
-    global SUBSCRIBED_KEYS
-    keys = set(k for k in keys if k)
-    now = time.time()
-    for k in keys:
-        LAST_TOUCH[k] = now
-
-    if STREAMER is None or not STREAMER_CONNECTED:
-        return
-
-    with WS_LOCK:
-        to_add = list(keys - SUBSCRIBED_KEYS)
-        if to_add:
-            try:
-                for i in range(0, len(to_add), 50):
-                    STREAMER.subscribe(to_add[i:i + 50], "full")
-                SUBSCRIBED_KEYS.update(to_add)
-                print(f"[WS] +subscribed {len(to_add)} keys (total: {len(SUBSCRIBED_KEYS)})")
-            except Exception as e:
-                print(f"[WS] subscribe error: {e}")
-
-        stale = [k for k in SUBSCRIBED_KEYS if now - LAST_TOUCH.get(k, 0) > 60]
-        if stale:
-            try:
-                for i in range(0, len(stale), 50):
-                    STREAMER.unsubscribe(stale[i:i + 50])
-                for k in stale:
-                    SUBSCRIBED_KEYS.discard(k)
-                    STATE_MEMORY.pop(k, None)
-                    LAST_TOUCH.pop(k, None)
-                print(f"[WS] -unsubscribed {len(stale)} stale keys")
-            except Exception as e:
-                print(f"[WS] unsubscribe error: {e}")
-
-
-def ws_watchdog():
+def uploader():
+    """Single background thread: one HF commit per batch (all websockets' files together)."""
+    from huggingface_hub import CommitOperationAdd
+    pending = []
     while True:
+        item = UPLOAD_Q.get()
+        if item is None:
+            UPLOAD_Q.task_done()
+            break
+        files, msg = item
+        files = pending + files
+        ok = False
+        for attempt in range(1, 6):
+            try:
+                hf_api().create_commit(
+                    repo_id=HF_REPO_ID, repo_type="dataset", commit_message=msg,
+                    operations=[CommitOperationAdd(path_in_repo=p, path_or_fileobj=b) for p, b in files])
+                ok = True
+                log(f"HF commit OK: {len(files)} file(s) | {msg}")
+                break
+            except Exception as e:
+                log(f"HF commit attempt {attempt}/5 failed: {str(e)[:160]}")
+                time.sleep(min(60, 5 * 2 ** attempt))
+        pending = [] if ok else files[-60:]      # retried together with the next batch
+        if not ok:
+            log("HF upload failed; files are still in out/ (workflow artifact) and will be retried with the next batch.")
+        UPLOAD_Q.task_done()
+
+
+# ==========================================================================
+# 4. ANGEL ONE LOGIN (client code + PIN + TOTP) - no stored token needed
+# ==========================================================================
+def angel_login():
+    from SmartApi import SmartConnect
+    import pyotp
+    sc = SmartConnect(api_key=API_KEY)
+    last = ""
+    for attempt in range(1, 4):
+        code = pyotp.TOTP(TOTP_SECRET).now()
+        d = None
         try:
-            now = time.time()
-            if STREAMER is None:
-                start_streamer(keys=SUBSCRIBED_KEYS)
-            elif not STREAMER_CONNECTED and (now - WS_LAST_DOWN > 12):
-                print("[WS] Feed disconnected -> auto-reconnecting...")
-                start_streamer(keys=SUBSCRIBED_KEYS)
+            d = sc.generateSession(CLIENT_CODE, PIN, code)
         except Exception as e:
-            print(f"[WS] watchdog error: {e}")
-        time.sleep(10)
+            last = str(e)[:150]
+        if d and d.get("status"):
+            data = d["data"]
+            jwt = re.sub(r"^Bearer\s+", "", str(data.get("jwtToken", "")), flags=re.I)
+            feed = data.get("feedToken") or sc.getfeedToken()
+            if not (jwt and feed):
+                raise RuntimeError("Login succeeded but jwt/feed token missing in response.")
+            log("Angel login OK (TOTP).")
+            return {"jwt": jwt, "feed_token": feed}
+        if d:
+            last = str(d.get("message") or d.get("errorcode") or d)[:150]
+        log(f"Angel login attempt {attempt}/3 failed: {last}")
+        # Retry only for a TOTP problem (next 30s window). Wrong PIN/API key => stop, avoid account lock.
+        if "totp" not in last.lower():
+            break
+        time.sleep(30 - (time.time() % 30) + 1.5)
+    raise RuntimeError(f"Angel login failed: {last}")
 
 
 # ==========================================================================
-# 5. MASTER INSTRUMENTS LOADER (UPSTOX)
+# 5. UNIVERSE BUILDER (100% dynamic: constituents, strikes, expiries)
 # ==========================================================================
-def _cache_is_stale():
-    if not os.path.exists(CACHE_FILE):
-        return True
-    try:
-        cache_date = datetime.fromtimestamp(os.path.getmtime(CACHE_FILE), IST).strftime("%Y-%m-%d")
-        today_date = datetime.now(IST).strftime("%Y-%m-%d")
-        return cache_date != today_date
-    except Exception:
-        return True
-
-
-def update_master_db():
-    global SYSTEM_STATUS, MASTER_DB, SEARCH_INDEX, MASTER_VER
-    if not UPDATE_LOCK.acquire(blocking=False):
-        return
-    try:
-        if not MASTER_DB:
-            SYSTEM_STATUS["ready"] = False
-        SYSTEM_STATUS["message"] = "Downloading Upstox Master Data..."
-        print(">>> [BG TASK] STARTING DOWNLOAD (NSE, BSE, MCX)...")
-
-        df_nse = pd.read_json("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", compression="gzip")
-        df_bse = pd.read_json("https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz", compression="gzip")
-        df_mcx = pd.read_json("https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz", compression="gzip")
-
-        SYSTEM_STATUS["message"] = "Processing Master Data & Symbols..."
-        df = pd.concat([df_nse, df_bse, df_mcx], ignore_index=True)
-        mask = df["segment"].isin(["NSE_FO", "BSE_FO", "MCX_FO", "NSE_INDEX", "BSE_INDEX", "NSE_EQ"])
-        df = df[mask]
-
-        temp_db = {}
-        search_list = []
-        spot_lookup = {}
-
-        for _, row in df.iterrows():
-            seg = row["segment"]
-            if seg == "NSE_EQ":
-                sym = str(row["trading_symbol"]).strip().upper()
-                spot_lookup[sym] = row["instrument_key"]
-            elif seg in ("NSE_INDEX", "BSE_INDEX"):
-                sym = str(row["trading_symbol"]).strip().upper()
-                spot_lookup[sym] = row["instrument_key"]
-                spot_lookup[str(row["name"]).strip().upper()] = row["instrument_key"]
-
-        for _, row in df.iterrows():
-            seg = row["segment"]
-            if seg not in ("NSE_FO", "BSE_FO", "MCX_FO"):
-                continue
-
-            sym = row["trading_symbol"]
-            key = row["instrument_key"]
-            root = ""
-            us = row.get("underlying_symbol")
-            if pd.notna(us) and str(us).strip() != "":
-                root = str(us).strip().upper()
-            if not root:
-                asym = row.get("asset_symbol")
-                if pd.notna(asym) and str(asym).strip() != "":
-                    root = str(asym).strip().upper()
-            if not root:
-                nm = row.get("name")
-                if pd.notna(nm):
-                    root = str(nm).strip().upper()
-
-            clean_root = root.replace(" ", "")
-            if not clean_root:
-                continue
-
-            if clean_root not in temp_db:
-                spot_key = ""
-                if clean_root in INDEX_MAP:
-                    spot_key = INDEX_MAP[clean_root]
-                elif root in spot_lookup:
-                    spot_key = spot_lookup[root]
-                elif clean_root in spot_lookup:
-                    spot_key = spot_lookup[clean_root]
-
-                exch_code = seg.split("_")[0]
-                display_name = row["name"] if pd.notna(row["name"]) else root
-                temp_db[clean_root] = {"spot": spot_key, "exch": exch_code, "name": display_name, "items": []}
-
-            inst_type = row.get("instrument_type", "")
-            exp = 0
-            raw_exp = row.get("expiry")
-            if pd.notna(raw_exp):
-                try:
-                    if isinstance(raw_exp, (int, float)):
-                        exp = int(raw_exp / 1000) if raw_exp > 1e11 else int(raw_exp)
-                    elif isinstance(raw_exp, str):
-                        dt = datetime.strptime(raw_exp[:10], "%Y-%m-%d")
-                        exp = int(dt.replace(hour=23, minute=59, second=59, tzinfo=IST).timestamp())
-                except Exception:
-                    pass
-
-            strike = float(row.get("strike_price", 0.0) or 0.0)
-            t_mapped = "FUT"
-            if inst_type == "CE":
-                t_mapped = "CE"
-            elif inst_type == "PE":
-                t_mapped = "PE"
-            elif inst_type in ["FUTIDX", "FUTSTK", "FUTCOM", "FUTBLN", "FUTENR"]:
-                t_mapped = "FUT"
-
-            temp_db[clean_root]["items"].append({
-                "s": key, "dis": sym, "e": exp, "k": strike, "t": t_mapped
-            })
-
-        final_db = {}
-        for root, data in temp_db.items():
-            if not data["items"]:
-                continue
-            sorted_items = sorted(data["items"], key=lambda x: (x["e"], x["k"]))
-            final_db[root] = {"spot": data["spot"], "exch": data["exch"], "items": sorted_items}
-            search_list.append({
-                "root": root, "name": data["name"], "exch": data["exch"], "display": f"{data['name']} ({root})"
-            })
-
-        MASTER_DB = final_db
-        SEARCH_INDEX = sorted(search_list, key=lambda x: x["root"])
-        MASTER_VER += 1
-
-        with open(CACHE_FILE, "w") as f:
-            json.dump({"db": final_db, "idx": SEARCH_INDEX}, f)
-
-        SYSTEM_STATUS["ready"] = True
-        SYSTEM_STATUS["message"] = "Ready"
-        print(f">>> [BG TASK] COMPLETE. Loaded {len(SEARCH_INDEX)} roots successfully.")
-    except Exception as e:
-        print(f">>> [BG TASK] ERROR: {e}")
-        SYSTEM_STATUS["message"] = f"Error: {str(e)}"
-    finally:
-        UPDATE_LOCK.release()
-
-
-def load_master_db_on_boot():
-    global MASTER_DB, SEARCH_INDEX, MASTER_VER
-    if os.path.exists(CACHE_FILE):
+def retry(fn, n=3, wait=3):
+    for i in range(n):
         try:
-            print(">>> STARTUP: Loading Master Cache...")
-            with open(CACHE_FILE, "r") as f:
-                data = json.load(f)
-                MASTER_DB = data["db"]
-                SEARCH_INDEX = data["idx"]
-            MASTER_VER += 1
-            SYSTEM_STATUS["ready"] = True
-            SYSTEM_STATUS["message"] = "Ready (Cached)"
-        except Exception:
-            pass
-
-    if not SYSTEM_STATUS["ready"] or _cache_is_stale():
-        print(">>> STARTUP: Refreshing Master DB in background...")
-        threading.Thread(target=update_master_db, daemon=True).start()
+            return fn()
+        except Exception as e:
+            if i == n - 1:
+                raise
+            log(f"retry {i + 1}/{n - 1} after error: {str(e)[:120]}")
+            time.sleep(wait)
 
 
-# ==========================================================================
-# 5b. STOCKS DATA (Top weighted stocks of NIFTY / BANKNIFTY -> Overall & Buyers flow)
-# ==========================================================================
-OVERLAY_DEFS = {
-    "NIFTY": {
-        "label": "NIFTY 50",
-        "top": 7,
-        "csv": [
-            "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
-            "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
-        ],
-        # approximate weights - used only if the live weight sources are unreachable
-        "fallback": {"HDFCBANK": 13.0, "RELIANCE": 9.0, "ICICIBANK": 8.5, "INFY": 5.5,
-                     "BHARTIARTL": 5.0, "ITC": 4.0, "LT": 4.0, "TCS": 3.8, "AXISBANK": 3.0, "SBIN": 3.0},
-    },
-    "BANKNIFTY": {
-        "label": "BANK NIFTY",
-        "top": 5,
-        "csv": [
-            "https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv",
-            "https://nsearchives.nseindia.com/content/indices/ind_niftybanklist.csv",
-        ],
-        "fallback": {"HDFCBANK": 28.0, "ICICIBANK": 24.0, "SBIN": 9.0, "KOTAKBANK": 8.5, "AXISBANK": 8.0},
-    },
-}
-OVERLAY_RANGES = [1, 2, 3, 4, 5]
-OVERLAY_W_CACHE = {}
-OVERLAY_DBS = {}
-OVERLAY_FAIL = {}
-OVERLAY_LOCKS = {i: threading.Lock() for i in OVERLAY_DEFS}
-_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
-
-
-def _fetch_index_weights(index):
-    """Returns (weights_dict, is_live). Live = CSV constituents + TradingView float market-cap."""
-    idef = OVERLAY_DEFS[index]
-    symbols = []
-    for url in idef["csv"]:
+def load_nifty_csv(urls):
+    for url in urls:
         try:
-            r = requests.get(url, headers={"User-Agent": _UA}, timeout=10)
+            r = requests.get(url, headers=HDR, timeout=15)
             if r.status_code == 200 and "Symbol" in r.text:
                 df = pd.read_csv(io.StringIO(r.text))
-                df["Symbol"] = df["Symbol"].astype(str).str.strip()
-                symbols = df["Symbol"].dropna().tolist()
-                if symbols:
-                    break
+                return [s for s in df["Symbol"].dropna().astype(str).str.strip().str.upper().tolist() if s and s != "NAN"]
         except Exception:
             pass
-    if symbols:
-        tv_to_nse = {f"NSE:{s.replace('-', '_')}": s for s in symbols}
-        payload = {"symbols": {"tickers": list(tv_to_nse.keys())},
-                   "columns": ["close", "float_shares_outstanding", "market_cap_basic"]}
-        try:
-            resp = requests.post("https://scanner.tradingview.com/india/scan", json=payload,
-                                 headers={"User-Agent": _UA, "Content-Type": "application/json"}, timeout=15)
-            if resp.status_code == 200:
-                ffmc = {s: 0.0 for s in symbols}
-                for item in resp.json().get("data", []):
-                    sym = tv_to_nse.get(item.get("s"))
-                    if not sym:
-                        continue
-                    close, fl, mcap = (item.get("d") or [None, None, None])[:3]
-                    if close and fl:
-                        ffmc[sym] = float(close) * float(fl)
-                    elif mcap:
-                        ffmc[sym] = float(mcap)
-                tot = sum(ffmc.values())
-                if tot > 0 and sum(1 for v in ffmc.values() if v > 0) >= max(3, len(symbols) // 2):
-                    return {s: (v / tot) * 100 for s, v in ffmc.items()}, True
-        except Exception:
-            pass
-    return dict(idef["fallback"]), False
+    raise RuntimeError(f"Failed to load CSV from {urls}")
 
 
-def _get_weights_cached(index):
-    c = OVERLAY_W_CACHE.get(index)
-    if c and time.time() - c["t"] < c["ttl"]:
-        return c["w"]
-    w, live = _fetch_index_weights(index)
-    if w:
-        OVERLAY_W_CACHE[index] = {"w": w, "t": time.time(), "ttl": 6 * 3600 if live else 300}
-    return w
-
-
-def _today_midnight_sec():
-    return int(datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-
-
-def _build_overlay_db(index):
-    lock = OVERLAY_LOCKS[index]
-    if not lock.acquire(blocking=False):
-        return
-    try:
-        if not SYSTEM_STATUS["ready"] or not MASTER_DB:
-            return
-        ver = MASTER_VER
-        db_ref = MASTER_DB
-        weights = _get_weights_cached(index)
-        if not weights:
-            OVERLAY_FAIL[index] = time.time()
-            return
-
-        resolved = {}
-        for sym, w in weights.items():
-            key = sym.upper().replace(" ", "")
-            if key not in db_ref:
-                for cand in (sym.replace("_", "-"), sym.replace("_", "&"), sym.replace("_", ""), sym.replace("_", " ")):
-                    c_up = cand.upper().replace(" ", "")
-                    if c_up in db_ref:
-                        key = c_up
-                        break
-            if key in db_ref:
-                resolved[key] = resolved.get(key, 0.0) + w
-
-        today_sec = _today_midnight_sec()
-        top_n = OVERLAY_DEFS[index]["top"]
-        stocks, exp_labels = [], []
-
-        for sym, w in sorted(resolved.items(), key=lambda x: x[1], reverse=True):
-            if len(stocks) >= top_n:
-                break
-            entry = db_ref.get(sym) or {}
-            by_exp = {}
-            for it in entry.get("items", []):
-                if it["t"] in ("CE", "PE") and it["e"] >= today_sec:
-                    by_exp.setdefault(it["e"], []).append(it)
-            if not by_exp:
-                continue
-            cur_exp = min(by_exp.keys())
-            exp_lbl = datetime.fromtimestamp(cur_exp, IST).strftime("%d %b").upper()
-            exp_labels.append(exp_lbl)
-            strikes_map = {}
-            for it in by_exp[cur_exp]:
-                k = float(it["k"])
-                if k > 0:
-                    strikes_map.setdefault(k, {})[it["t"]] = it["s"]
-            ks = sorted(strikes_map.keys())
-            ce = {k: strikes_map[k]["CE"] for k in ks if "CE" in strikes_map[k]}
-            pe = {k: strikes_map[k]["PE"] for k in ks if "PE" in strikes_map[k]}
-            stocks.append({"r": sym, "w": round(w, 2), "eq": entry.get("spot", ""), "ks": ks, "ce": ce, "pe": pe})
-
-        if not stocks:
-            OVERLAY_FAIL[index] = time.time()
-            return
-        common_exp = max(set(exp_labels), key=exp_labels.count) if exp_labels else "--"
-        OVERLAY_DBS[index] = {"stocks": stocks, "expiry": common_exp, "master_ver": ver}
-        OVERLAY_FAIL.pop(index, None)
-        print(f"[STOCKS] Built {index}: top {len(stocks)} stocks, expiry {common_exp}")
-    except Exception as e:
-        OVERLAY_FAIL[index] = time.time()
-        print(f"[STOCKS] build error ({index}): {e}")
-    finally:
-        lock.release()
-
-
-def get_overlay_db(index):
-    db = OVERLAY_DBS.get(index)
-    if db and db.get("master_ver") == MASTER_VER and db.get("stocks"):
-        return db
-    return None
-
-
-def ensure_overlay_db(index):
-    if get_overlay_db(index):
-        return
-    if time.time() - OVERLAY_FAIL.get(index, 0) < 30:
-        return
-    if not OVERLAY_LOCKS[index].locked():
-        threading.Thread(target=_build_overlay_db, args=(index,), daemon=True).start()
-
-
-def preload_overlays():
-    while not SYSTEM_STATUS["ready"]:
-        time.sleep(1)
-    for idx in OVERLAY_DEFS:
-        _build_overlay_db(idx)
-
-
-def _strike_flow(strikes, stock):
-    """Returns (overall, buyers, seen) summed over the given strikes."""
-    o_sum = a_sum = 0.0
-    seen = 0
-    for k in strikes:
-        ce_k = stock["ce"].get(k)
-        pe_k = stock["pe"].get(k)
-        ce = STATE_MEMORY.get(ce_k) if ce_k else None
-        pe = STATE_MEMORY.get(pe_k) if pe_k else None
-        if ce or pe:
-            seen += 1
-        CB = ce["tbq"] if ce else 0.0
-        CS = ce["tsq"] if ce else 0.0
-        PB = pe["tbq"] if pe else 0.0
-        PS = pe["tsq"] if pe else 0.0
-        o_sum += CB + PS - (PB + CS)
-        a_sum += CB - PB
-    return o_sum, a_sum, seen
-
-
-def _build_stock_row(stock):
-    q = STATE_MEMORY.get(stock["eq"]) if stock["eq"] else None
-    spot = ((q.get("ltp") or q.get("cp") or 0.0) if q else 0.0)
-    cp = ((q.get("cp") or 0.0) if q else 0.0)
-    chp = (spot - cp) / cp * 100 if cp and spot else 0.0
-    row = {"r": stock["r"], "w": stock["w"], "spot": round(spot, 2), "chp": round(chp, 2),
-           "atm": None, "o": [None] * len(OVERLAY_RANGES), "a": [None] * len(OVERLAY_RANGES)}
-    ks = stock["ks"]
-    if not ks or not spot:
-        return row
-    i = min(bisect.bisect_left(ks, spot), len(ks) - 1)
-    row["atm"] = ks[i]
-    for idx, n in enumerate(OVERLAY_RANGES):
-        o, a, seen = _strike_flow(ks[max(0, i - n): i] + ks[i: i + n], stock)
-        if seen:
-            row["o"][idx] = round(o)
-            row["a"][idx] = round(a)
-    return row
-
-
-# ==========================================================================
-# 6. LIFESPAN & FASTAPI APP
-# ==========================================================================
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    load_master_db_on_boot()
-    start_streamer(keys=[])
-    threading.Thread(target=ws_watchdog, daemon=True).start()
-    threading.Thread(target=preload_overlays, daemon=True).start()
-    yield
-
-
-app = FastAPI(lifespan=lifespan)
-
-
-# ==========================================================================
-# 7. ROUTES
-# ==========================================================================
-@app.get("/")
-def home(request: Request):
-    if not _verify_session(request):
-        return HTMLResponse(LOGIN_TEMPLATE)
-    return HTMLResponse(HTML_TEMPLATE)
-
-
-@app.post("/api/login")
-def login(payload: dict = Body(...)):
-    pin = str(payload.get("pin", "")).strip()
-    if pin == AUTH_PIN:
-        resp = JSONResponse({"status": "success"})
-        resp.set_cookie(
-            key="session_id",
-            value=_make_session_token(AUTH_USER),
-            max_age=30 * 24 * 3600,
-            httponly=True,
-            samesite="lax",
-        )
-        return resp
-    return JSONResponse({"status": "error", "message": "Invalid PIN"}, status_code=401)
-
-
-@app.get("/logout")
-def logout():
-    resp = RedirectResponse(url="/")
-    resp.delete_cookie("session_id")
-    return resp
-
-
-@app.get("/api/status")
-def get_status(request: Request):
-    return JSONResponse({
-        **SYSTEM_STATUS,
-        "master_ver": MASTER_VER,
-        "ws_connected": STREAMER_CONNECTED,
-        "ws_symbols": len(SUBSCRIBED_KEYS),
-    })
-
-
-@app.get("/api/search")
-def search_symbol(request: Request, q: str = Query(..., min_length=1)):
-    if not _verify_session(request):
-        return JSONResponse([], status_code=401)
-    if not SYSTEM_STATUS["ready"]:
-        return JSONResponse([])
-    query = q.strip().upper()
-    results = [x for x in SEARCH_INDEX if x["root"].startswith(query)]
-    if len(results) < 25:
-        results += [x for x in SEARCH_INDEX if (query in x["name"].upper() or query in x["root"]) and x not in results][:15]
-    return JSONResponse(results[:30])
-
-
-@app.get("/api/chain")
-def get_chain(request: Request, symbol: str):
-    if not _verify_session(request):
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
-    root = symbol.strip().upper()
-    if root in MASTER_DB:
-        return JSONResponse(MASTER_DB[root])
-    return JSONResponse({"error": "Symbol not found"}, status_code=404)
-
-
-@app.post("/api/restart")
-def restart_stream(request: Request):
-    if not _verify_session(request):
-        return JSONResponse({"status": "error", "msg": "Unauthorized"}, status_code=401)
-    start_streamer(keys=SUBSCRIBED_KEYS)
-    return JSONResponse({"status": "ok"})
-
-
-@app.post("/api/recheck_symbols")
-def recheck_symbols(background_tasks: BackgroundTasks, request: Request):
-    if not _verify_session(request):
-        return JSONResponse({"status": "error", "msg": "Unauthorized"}, status_code=401)
-    SYSTEM_STATUS["message"] = "Updating Master Symbols..."
-    background_tasks.add_task(update_master_db)
-    return JSONResponse({"status": "ok"})
-
-
-@app.post("/api/live_data")
-def live_data(request: Request, payload: dict = Body(...)):
-    if not _verify_session(request):
-        return JSONResponse({"status": "unauthorized"}, status_code=401)
-
-    keys: List[str] = payload.get("keys", []) or []
-    ensure_subscribed(keys)
-
-    out = {}
-    for k in keys:
-        st = STATE_MEMORY.get(k)
-        if not st:
+def fetch_tv_data(symbols):
+    tv_to_nse = {}
+    for s in symbols:
+        tv_to_nse[f"NSE:{s}"] = s
+        tv_to_nse[f"NSE:{s.replace('-', '_').replace('&', '_')}"] = s
+    idx_tickers = {"NSE:NIFTY": "NIFTY", "NSE:BANKNIFTY": "BANKNIFTY", "BSE:SENSEX": "SENSEX"}
+    all_tickers = list(dict.fromkeys(list(tv_to_nse.keys()) + list(idx_tickers.keys())))
+    resp = requests.post(
+        "https://scanner.tradingview.com/india/scan",
+        json={"symbols": {"tickers": all_tickers}, "columns": ["close", "float_shares_outstanding", "market_cap_basic"]},
+        headers={"User-Agent": HDR["User-Agent"], "Content-Type": "application/json"}, timeout=25)
+    resp.raise_for_status()
+    spots, ffmc, idx_spots = {}, {}, {}
+    for item in resp.json().get("data", []):
+        tkr = item.get("s")
+        close, fl, mcap = item.get("d", [None, None, None])
+        if tkr in idx_tickers:
+            idx_spots[idx_tickers[tkr]] = float(close) if close else 0.0
             continue
-        ltp = st.get("ltp", 0.0) or 0.0
-        cp = st.get("cp", 0.0) or 0.0
-        out[k] = {
-            "instrument_token": k,
-            "last_price": ltp,
-            "net_change": round(ltp - cp, 2) if cp else 0.0,
-            "oi": st.get("oi", 0.0) or 0.0,
-            "volume": st.get("vol", 0.0) or 0.0,
-            "total_buy_quantity": st.get("tbq", 0.0) or 0.0,
-            "total_sell_quantity": st.get("tsq", 0.0) or 0.0,
-        }
+        sym = tv_to_nse.get(tkr)
+        if not sym:
+            continue
+        if close:
+            spots[sym] = float(close)
+        if close and fl:
+            ffmc[sym] = max(ffmc.get(sym, 0.0), float(close) * float(fl))
+        elif mcap:
+            ffmc[sym] = max(ffmc.get(sym, 0.0), float(mcap))
+        else:
+            ffmc.setdefault(sym, 0.0)
+    return spots, ffmc, idx_spots
 
-    return JSONResponse({"status": "success", "data": out, "ws_connected": STREAMER_CONNECTED})
+
+def live_constituents(nse_isin_to_sym, bse_code_to_isin, bse_sym_to_isin):
+    n50 = load_nifty_csv(["https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
+                          "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv"])
+    bnk = load_nifty_csv(["https://www.niftyindices.com/IndexConstituent/ind_niftybanklist.csv",
+                          "https://nsearchives.nseindia.com/content/indices/ind_niftybanklist.csv"])
+    html = requests.get("https://en.wikipedia.org/wiki/List_of_BSE_SENSEX_companies", headers=HDR, timeout=20).text
+    tbl = next(t for t in pd.read_html(io.StringIO(html)) if "Symbol" in t.columns and "Ticker" in t.columns)
+    sx = []
+    for _, row in tbl.dropna(subset=["Symbol", "Ticker"]).iterrows():
+        raw_sym = str(row["Symbol"]).strip().upper()
+        if raw_sym in ("", "NAN"):
+            continue
+        code = str(row["Ticker"]).split(".")[0].strip()
+        bo_sym = raw_sym.replace(".BO", "").strip()
+        isin = bse_code_to_isin.get(code) or bse_sym_to_isin.get(bo_sym, "")
+        nsym = nse_isin_to_sym.get(isin, bo_sym)
+        if nsym and nsym != "NAN" and nsym not in sx:
+            sx.append(nsym)
+    if len(n50) < 45 or len(bnk) < 10 or len(sx) < 25:
+        raise RuntimeError(f"Constituent lists look incomplete ({len(n50)}/{len(bnk)}/{len(sx)})")
+    return {"NIFTY50": n50, "BANKNIFTY": bnk, "SENSEX": sx}
 
 
-@app.post("/api/stocks_data")
-def stocks_data(request: Request, payload: dict = Body(default={})):
-    if not _verify_session(request):
-        return JSONResponse({"status": "unauthorized"}, status_code=401)
-    index = str(payload.get("index") or "NIFTY").strip().upper()
-    if index not in OVERLAY_DEFS:
-        index = "NIFTY"
-    label = OVERLAY_DEFS[index]["label"]
+def nearest_idx(ks, spot):
+    i = bisect.bisect_left(ks, spot)
+    if i <= 0:
+        return 0
+    if i >= len(ks):
+        return len(ks) - 1
+    return i if (ks[i] - spot) < (spot - ks[i - 1]) else i - 1
 
-    if not SYSTEM_STATUS["ready"]:
-        return JSONResponse({"status": "wait", "msg": SYSTEM_STATUS.get("message", "Loading..."), "index": index})
 
-    db = get_overlay_db(index)
-    if db is None:
-        ensure_overlay_db(index)
-        failed = (time.time() - OVERLAY_FAIL.get(index, 0)) < 30
-        msg = f"Could not load {label} stocks, retrying..." if failed else f"Loading {label} stocks..."
-        return JSONResponse({"status": "wait", "msg": msg, "index": index})
+def build_universe():
+    log("Loading Upstox instrument files (ISIN mapping)...")
+    u_nse = retry(lambda: pd.read_json("https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz", compression="gzip"))
+    u_bse = retry(lambda: pd.read_json("https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz", compression="gzip"))
+    u_nse_eq = u_nse[(u_nse["segment"] == "NSE_EQ") & (u_nse["instrument_type"] == "EQ")].copy()
+    u_nse_eq["sym"] = u_nse_eq["trading_symbol"].astype(str).str.strip().str.upper()
+    nse_isin_to_sym = dict(zip(u_nse_eq["isin"].astype(str).str.strip(), u_nse_eq["sym"]))
+    nse_sym_to_isin = dict(zip(u_nse_eq["sym"], u_nse_eq["isin"].astype(str).str.strip()))
+    u_bse_eq = u_bse[u_bse["segment"] == "BSE_EQ"].copy()
+    rank = {"A": 0, "B": 1, "T": 2, "X": 3, "XT": 4}
+    u_bse_eq["rk"] = u_bse_eq["instrument_type"].map(rank).fillna(9)
+    u_bse_eq = u_bse_eq.sort_values("rk")
+    codes = u_bse_eq["exchange_token"].astype(str).str.split(".").str[0]
+    bse_isin_to_code = dict(zip(u_bse_eq["isin"].dropna().astype(str).str.strip(), codes))
+    bse_code_to_isin = dict(zip(codes, u_bse_eq["isin"].astype(str).str.strip()))
+    bse_sym_to_isin = dict(zip(u_bse_eq["trading_symbol"].astype(str).str.strip().str.upper(), u_bse_eq["isin"].astype(str).str.strip()))
+    del u_nse, u_bse, u_nse_eq, u_bse_eq
 
-    stocks_all = db["stocks"]
-    keys_needed = []
-    for st in stocks_all:
-        if st["eq"]:
-            keys_needed.append(st["eq"])
-        ks = st["ks"]
-        q = STATE_MEMORY.get(st["eq"]) if st["eq"] else None
-        sp = ((q.get("ltp") or q.get("cp") or 0.0) if q else 0.0)
-        if ks and sp:
-            i = min(bisect.bisect_left(ks, sp), len(ks) - 1)
-            for j in range(max(0, i - 5), min(len(ks), i + 6)):
-                k = ks[j]
-                if k in st["ce"]:
-                    keys_needed.append(st["ce"][k])
-                if k in st["pe"]:
-                    keys_needed.append(st["pe"][k])
-    ensure_subscribed(keys_needed)
+    try:
+        groups = retry(lambda: live_constituents(nse_isin_to_sym, bse_code_to_isin, bse_sym_to_isin), n=3)
+        if hf_enabled() and SESSION == "morning":
+            try:
+                hf_put_bytes("_cache/constituents.json", json.dumps(groups).encode(), "cache constituents")
+            except Exception:
+                pass
+    except Exception as e:
+        log(f"Live constituents failed ({str(e)[:100]}); trying HF cache...")
+        groups = hf_get_json("_cache/constituents.json") if hf_enabled() else None
+        if not groups:
+            raise
+    n50, bnk, sx = groups["NIFTY50"], groups["BANKNIFTY"], groups["SENSEX"]
+    all_syms = sorted(set(n50) | set(bnk) | set(sx))
+    log(f"Constituents: NIFTY50={len(n50)} BANKNIFTY={len(bnk)} SENSEX={len(sx)} unique={len(all_syms)}")
 
-    return JSONResponse({
-        "status": "ok",
-        "index": index,
-        "label": label,
-        "expiry": db["expiry"],
-        "ranges": OVERLAY_RANGES,
-        "stocks": [_build_stock_row(st) for st in stocks_all],
-        "ws_connected": STREAMER_CONNECTED,
-    })
+    spots_map, ffmc_map, idx_spots = retry(lambda: fetch_tv_data(all_syms))
+
+    def index_weights(syms):
+        tot = sum(ffmc_map.get(s, 0.0) for s in syms)
+        w = {s: (ffmc_map.get(s, 0.0) / tot * 100.0) if tot > 0 else (100.0 / len(syms)) for s in syms}
+        return dict(sorted(w.items(), key=lambda x: x[1], reverse=True))
+
+    top_union = (set(list(index_weights(n50))[:TOP_N["NIFTY50"]])
+                 | set(list(index_weights(bnk))[:TOP_N["BANKNIFTY"]])
+                 | set(list(index_weights(sx))[:TOP_N["SENSEX"]]))
+
+    log("Downloading Angel One scrip master...")
+    rows = retry(lambda: requests.get(ANGEL_MASTER_URL, timeout=240).json())
+
+    def fmt_strike(v):
+        return str(int(v)) if float(v).is_integer() else ("%g" % v)
+
+    v100 = v1 = 0
+    for r in rows:
+        if v100 + v1 >= 400:
+            break
+        seg = str(r.get("exch_seg", "")).upper()
+        itype = str(r.get("instrumenttype", "")).upper()
+        sym = str(r.get("symbol", ""))
+        if seg in ("NFO", "BFO") and itype.startswith("OPT") and sym[-2:] in ("CE", "PE"):
+            try:
+                s = float(r.get("strike", 0) or 0)
+                if s > 0:
+                    if sym[:-2].endswith(fmt_strike(s / 100.0)): v100 += 1
+                    if sym[:-2].endswith(fmt_strike(s)): v1 += 1
+            except Exception:
+                pass
+    strike_div = 100.0 if v100 >= v1 else 1.0
+    today_ms = int(now_ist().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+    nse_eq, bse_tok, bse_name, idx_spot_tok = {}, {}, {}, {}
+    futs, opts = {}, {}
+    for r in rows:
+        seg = str(r.get("exch_seg", "") or "").upper()
+        itype = str(r.get("instrumenttype", "") or "").upper()
+        tok = str(r.get("token", "") or "").strip()
+        sym = str(r.get("symbol", "") or "").strip()
+        nm = str(r.get("name", "") or "").strip().upper()
+        if not tok:
+            continue
+        if seg == "NSE":
+            if itype == "AMXIDX":
+                if nm in ("NIFTY", "NIFTY 50") or sym.upper() in ("NIFTY", "NIFTY 50"):
+                    idx_spot_tok.setdefault("NIFTY", (f"1|{tok}", "NIFTY"))
+                elif nm in ("BANKNIFTY", "NIFTY BANK") or sym.upper() in ("BANKNIFTY", "NIFTY BANK"):
+                    idx_spot_tok.setdefault("BANKNIFTY", (f"1|{tok}", "BANKNIFTY"))
+            elif sym.upper().endswith("-EQ"):
+                nse_eq[sym[:-3].strip().upper()] = (f"1|{tok}", sym)
+                if nm:
+                    nse_eq.setdefault(nm, (f"1|{tok}", sym))
+        elif seg == "BSE":
+            if itype == "AMXIDX" and (nm == "SENSEX" or sym.upper() == "SENSEX"):
+                idx_spot_tok.setdefault("SENSEX", (f"3|{tok}", "SENSEX"))
+            else:
+                bse_tok[tok] = (f"3|{tok}", sym)
+                if nm:
+                    bse_name.setdefault(nm, (f"3|{tok}", sym))
+        elif seg in ("NFO", "BFO"):
+            try:
+                exp_dt = datetime.strptime(str(r.get("expiry", "") or "").strip(), "%d%b%Y").replace(hour=12, tzinfo=IST)
+            except Exception:
+                continue
+            exp_ms = int(exp_dt.timestamp() * 1000)
+            if exp_ms < today_ms:
+                continue
+            exp_str = exp_dt.strftime("%Y-%m-%d")
+            et = 2 if seg == "NFO" else 4
+            if itype.startswith("FUT"):
+                futs.setdefault((seg, nm), []).append((exp_ms, exp_str, f"{et}|{tok}", sym))
+            elif itype.startswith("OPT") and sym[-2:] in ("CE", "PE"):
+                try:
+                    k = float(r.get("strike", 0) or 0) / strike_div
+                except Exception:
+                    continue
+                if k > 0:
+                    ed = opts.setdefault((seg, nm), {}).setdefault(exp_ms, {"exp_str": exp_str, "strikes": {}})
+                    ed["strikes"].setdefault(k, []).append((f"{et}|{tok}", sym))
+    idx_spot_tok.setdefault("NIFTY", ("1|99926000", "NIFTY"))
+    idx_spot_tok.setdefault("BANKNIFTY", ("1|99926009", "BANKNIFTY"))
+    idx_spot_tok.setdefault("SENSEX", ("3|99919000", "SENSEX"))
+    del rows
+
+    specs, keys_mode = [], {}
+
+    def add_spec(root, exch, expiry, insts, modes, prio, opt=None):
+        if not insts:
+            return
+        for k in insts:
+            keys_mode[k] = modes
+        specs.append({"root": root, "exchange": exch, "expiry": expiry, "instruments": insts,
+                      "prio": prio, "ws": 0, "opt": opt})
+
+    def window(ks, centre, half):
+        return ks[max(0, centre - half): min(len(ks), centre + half + 1)]
+
+    # A. INDICES: spot, 2 futures, option chains
+    for idx_name, exch, seg, n_exp in [("NIFTY", "NSE", "NFO", 8), ("BANKNIFTY", "NSE", "NFO", 1), ("SENSEX", "BSE", "BFO", 1)]:
+        spot_key, spot_lbl = idx_spot_tok[idx_name]
+        add_spec(idx_name, exch, "Index Spot", {spot_key: spot_lbl}, 1, 0)
+        for _, f_exp, fk, fsym in sorted(futs.get((seg, idx_name), []), key=lambda x: x[0])[:2]:
+            add_spec(idx_name, exch, f"Index Fut {f_exp}", {fk: fsym}, 3, 0)
+        ref = idx_spots.get(idx_name, 0.0)
+        for rank_i, exp_ms in enumerate(sorted(opts.get((seg, idx_name), {}).keys())[:n_exp]):
+            ed = opts[(seg, idx_name)][exp_ms]
+            ks = sorted(ed["strikes"].keys())
+            if not ks:
+                continue
+            centre = nearest_idx(ks, ref if ref > 0 else ks[len(ks) // 2])
+            insts = {ok: osym for k in window(ks, centre, IDX_ATM_N) for ok, osym in ed["strikes"][k]}
+            om = {"spot_key": spot_key, "ks": ks, "strikes": ed["strikes"], "half": IDX_ATM_N, "centre": centre}
+            add_spec(idx_name, exch, f"Option {ed['exp_str']}", insts, 3, 1 if rank_i == 0 else 2 + rank_i, om)
+
+    # B. STOCKS: NSE cash, BSE cash, 2 futures, options for top-weight stocks
+    for s in all_syms:
+        nse_key = None
+        if s in nse_eq:
+            nse_key, nsym = nse_eq[s]
+            add_spec(s, "NSE", "Stock Cash", {nse_key: nsym}, 2, 0)
+        isin = nse_sym_to_isin.get(s, "")
+        bcode = bse_isin_to_code.get(isin, "")
+        bk = bsym = None
+        if bcode and bcode in bse_tok:
+            bk, bsym = bse_tok[bcode]
+        elif s in bse_name:
+            bk, bsym = bse_name[s]
+        if bk:
+            lbl = f"{s}-BSE" if (not bsym or bsym.endswith(("CE", "PE"))) else f"{bsym}-BSE"
+            add_spec(s, "BSE", "Stock Cash", {bk: lbl}, 2, 0)
+        fut_key = None
+        for i, (_, f_exp, fk, fsym) in enumerate(sorted(futs.get(("NFO", s), []), key=lambda x: x[0])[:2]):
+            add_spec(s, "NSE", f"Stock Fut {f_exp}", {fk: fsym}, 3, 0)
+            if i == 0:
+                fut_key = fk
+        if s in top_union:
+            exps = sorted(opts.get(("NFO", s), {}).keys())
+            sp = spots_map.get(s, 0.0)
+            if exps and sp > 0:
+                ed = opts[("NFO", s)][exps[0]]
+                ks = sorted(ed["strikes"].keys())
+                if ks:
+                    centre = nearest_idx(ks, sp)
+                    insts = {ok: osym for k in window(ks, centre, STK_ATM_N) for ok, osym in ed["strikes"][k]}
+                    om = {"spot_key": nse_key or fut_key, "ks": ks, "strikes": ed["strikes"], "half": STK_ATM_N, "centre": centre}
+                    add_spec(s, "NSE", f"Option {ed['exp_str']}", insts, 3, 2, om)
+
+    BUCKET_SPECS[:] = specs
+    ALL_KEYS.clear()
+    ALL_KEYS.update(keys_mode)
+    log(f"Universe: {len(specs)} buckets/min, {sum(len(x['instruments']) for x in specs)} tokens wanted.")
 
 
 # ==========================================================================
-# 8. FRONTEND TEMPLATES
+# 6. FIXED WEBSOCKET LAYOUT  (same root + expiry bucket always on ONE websocket)
 # ==========================================================================
-LOGIN_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>Login | PRO FLOW</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap" rel="stylesheet">
-    <style>
-        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-        body {
-            margin: 0; min-height: 100dvh; display: flex; justify-content: center; align-items: center;
-            background: #0f172a; font-family: 'Inter', sans-serif; padding: 16px;
-        }
-        .card {
-            width: 100%; max-width: 360px; background: rgba(255, 255, 255, 0.04);
-            border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 18px;
-            padding: 32px 24px; text-align: center;
-            box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
-        }
-        .brand { color: #fff; font-size: 22px; font-weight: 800; letter-spacing: 0.8px; margin-bottom: 18px; }
-        .user-pill {
-            display: inline-flex; align-items: center; gap: 8px; padding: 8px 18px;
-            background: rgba(99, 102, 241, 0.18); border: 1px solid rgba(99, 102, 241, 0.45);
-            color: #e0e7ff; border-radius: 999px; font-weight: 700; font-size: 14px; margin-bottom: 22px;
-        }
-        .user-dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; }
-        input {
-            width: 100%; padding: 14px; border-radius: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(0, 0, 0, 0.28);
-            color: #fff; font-family: 'JetBrains Mono', monospace; font-size: 20px; font-weight: 700;
-            text-align: center; letter-spacing: 6px; outline: none; margin-bottom: 14px;
-        }
-        input:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25); }
-        button {
-            width: 100%; padding: 14px; border: none; border-radius: 10px;
-            background: #6366f1; color: #fff; font-weight: 800; font-size: 14px;
-            letter-spacing: 0.5px; cursor: pointer; transition: 0.15s;
-        }
-        button:active { transform: scale(0.98); }
-        #err { color: #f87171; font-size: 12px; font-weight: 600; margin-top: 12px; min-height: 16px; }
-    </style>
-</head>
-<body>
-    <div class="card">
-        <div class="brand">PRO FLOW</div>
-        <div class="user-pill"><span class="user-dot"></span> Ashish</div>
-        <input type="password" id="pin" inputmode="numeric" pattern="[0-9]*" placeholder="•••••" autocomplete="off" autofocus onkeypress="if(event.key==='Enter') doLogin()">
-        <button id="loginBtn" onclick="doLogin()">UNLOCK</button>
-        <div id="err"></div>
-    </div>
-    <script>
-        async function doLogin() {
-            const pin = document.getElementById('pin').value.trim();
-            const btn = document.getElementById('loginBtn');
-            const err = document.getElementById('err');
-            if (!pin) { err.innerText = 'Enter PIN'; return; }
-            btn.innerText = 'VERIFYING...';
-            err.innerText = '';
-            try {
-                const res = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ pin })
-                });
-                const data = await res.json();
-                if (data.status === 'success') {
-                    btn.innerText = 'UNLOCKED';
-                    btn.style.background = '#10b981';
-                    location.reload();
-                } else {
-                    btn.innerText = 'UNLOCK';
-                    err.innerText = data.message || 'Invalid PIN';
-                    document.getElementById('pin').value = '';
-                    document.getElementById('pin').focus();
-                }
-            } catch (e) {
-                btn.innerText = 'UNLOCK';
-                err.innerText = 'Network error';
-            }
-        }
-    </script>
-</body>
-</html>
-"""
-
-HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>PRO FLOW</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet">
-    <style>
-        :root {
-            --bg: #f1f5f9;
-            --card: #ffffff;
-            --border: #e2e8f0;
-            --text: #0f172a;
-            --muted: #64748b;
-            --accent: #6c4af5;
-            --accent-soft: rgba(108, 74, 245, 0.1);
-            --green: #00b34d;
-            --green-bg: rgba(0, 200, 83, 0.08);
-            --red: #d50000;
-            --red-bg: rgba(213, 0, 0, 0.07);
-        }
-        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-        body {
-            margin: 0; background: var(--bg); color: var(--text);
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            min-height: 100dvh; display: flex; flex-direction: column;
-        }
-
-        /* Top Bar */
-        .topbar {
-            position: sticky; top: 0; z-index: 50;
-            background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(10px);
-            border-bottom: 1px solid var(--border);
-            padding: 9px 14px; display: flex; align-items: center; gap: 10px;
-        }
-        .brand-wrap { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-        .live-dot { width: 9px; height: 9px; border-radius: 50%; background: #cbd5e1; transition: 0.25s; }
-        .live-dot.on { background: #00c853; box-shadow: 0 0 0 3px rgba(0, 200, 83, 0.2); }
-        .live-dot.err { background: var(--red); }
-        .brand { font-weight: 800; font-size: 14px; letter-spacing: 0.4px; }
-
-        .top-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; }
-        .nav-sep { width: 1px; height: 22px; background: var(--border); margin: 0 2px; }
-        .pill-btn {
-            border: 1px solid var(--border); background: #fff; color: var(--text);
-            padding: 7px 13px; border-radius: 9px; font-size: 12px; font-weight: 800;
-            display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
-            transition: 0.15s; white-space: nowrap;
-        }
-        .pill-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-        .pill-btn:active { transform: scale(0.97); }
-        .icon-btn {
-            width: 36px; height: 36px; border-radius: 9px; border: 1px solid var(--border);
-            background: #fff; color: var(--muted); display: inline-flex;
-            align-items: center; justify-content: center; cursor: pointer;
-        }
-        .icon-btn:hover { border-color: #cbd5e1; color: var(--text); }
-        .icon-btn:active { transform: scale(0.95); }
-        .icon-btn.spin svg { animation: spin 0.7s linear infinite; color: var(--accent); }
-        @keyframes spin { to { transform: rotate(360deg); } }
-
-        /* Card Tabs Strip (only visible when >1 card) */
-        .tabs-strip {
-            display: none; gap: 8px; padding: 10px 14px 2px;
-            overflow-x: auto; scrollbar-width: none;
-        }
-        .tabs-strip::-webkit-scrollbar { display: none; }
-        .tab-chip {
-            border: 1px solid var(--border); background: #fff; color: var(--muted);
-            padding: 6px 12px; border-radius: 999px; font-size: 11px; font-weight: 800;
-            white-space: nowrap; cursor: pointer; flex-shrink: 0;
-        }
-        .tab-chip.active { background: var(--text); color: #fff; border-color: var(--text); }
-
-        /* Board Grid: compact fixed-limit boxes on PC so cards don't stretch across whole screen */
-        .board {
-            padding: 10px; display: grid; gap: 12px;
-            grid-template-columns: 1fr;
-            width: 100%; margin: 0 auto;
-        }
-        @media (min-width: 720px) {
-            .board {
-                grid-template-columns: repeat(auto-fill, minmax(330px, 368px));
-                justify-content: start;
-                padding: 16px; gap: 16px;
-            }
-        }
-
-        /* Symbol + Expiry Card */
-        .sym-card {
-            background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-            box-shadow: 0 3px 12px rgba(15, 23, 42, 0.05);
-            overflow: hidden; display: flex; flex-direction: column;
-        }
-        .card-head {
-            padding: 10px 12px; border-bottom: 1px solid #eef2f6;
-            display: flex; align-items: center; justify-content: space-between; gap: 8px;
-            background: #fafbfc;
-        }
-        .card-title-grp { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-        .sym-name { font-weight: 800; font-size: 14px; letter-spacing: 0.2px; }
-        .exch-tag {
-            font-size: 9px; font-weight: 800; padding: 2px 5px; border-radius: 4px;
-            color: #fff; background: #00b34d;
-        }
-        .exch-tag.BSE { background: #ea580c; }
-        .exch-tag.MCX { background: #2563eb; }
-
-        .exp-pill {
-            background: var(--accent-soft); color: var(--accent); border: none;
-            padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 800;
-            cursor: pointer; display: inline-flex; align-items: center; gap: 3px;
-        }
-        .add-exp-mini {
-            background: #f1f5f9; color: var(--muted); border: 1px solid var(--border);
-            padding: 2px 6px; border-radius: 6px; font-size: 10px; font-weight: 800;
-            cursor: pointer;
-        }
-
-        .card-right-grp { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-        .spot-btn {
-            border: none; background: transparent; padding: 0; text-align: right; cursor: pointer;
-        }
-        .spot-lbl { font-size: 9px; font-weight: 700; color: var(--muted); display: block; line-height: 1; }
-        .spot-val {
-            font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 14px;
-            color: var(--text); font-variant-numeric: tabular-nums;
-        }
-        .rm-btn {
-            width: 24px; height: 24px; border-radius: 6px; border: none; background: transparent;
-            color: #94a3b8; font-size: 16px; font-weight: 700; cursor: pointer;
-            display: inline-flex; align-items: center; justify-content: center;
-        }
-        .rm-btn:hover { background: #fee2e2; color: var(--red); }
-
-        /* Aggregate Flow Card Body (matches screenshot rhythm) */
-        .flow-body { padding: 12px; display: flex; flex-direction: column; }
-        .flow-sec {
-            padding-bottom: 12px; margin-bottom: 12px;
-            border-bottom: 1px solid #eef2f6;
-            display: flex; flex-direction: column; gap: 8px;
-        }
-        .flow-sec:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: none; }
-        .flow-title {
-            font-size: 10px; font-weight: 800; color: #888;
-            text-transform: uppercase; letter-spacing: 0.5px; text-align: left;
-        }
-
-        /* Exact format:
-           Sellers Difference (5): 1 line
-           OVERALL (7): 3 lines (3, 3, 1)
-           Buyer Difference (6): 2 lines (3, 3) */
-        .val-grid { display: grid; gap: 6px; width: 100%; }
-        .val-grid.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
-        .val-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; column-gap: 6px; }
-
-        .val-box {
-            border-radius: 6px; padding: 6px 2px; text-align: center;
-            font-family: 'JetBrains Mono', monospace; font-weight: 800;
-            line-height: 1.1; font-variant-numeric: tabular-nums;
-            color: var(--muted); background: #f8fafc;
-            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-        }
-        .val-grid.cols-5 .val-box {
-            font-size: clamp(10.5px, 2.95vw, 12.5px);
-            letter-spacing: -0.4px;
-            padding: 6px 1px;
-        }
-        .val-grid.cols-3 .val-box {
-            font-size: clamp(14px, 3.8vw, 17px);
-            letter-spacing: -0.3px;
-            padding: 7px 4px;
-        }
-        @media (min-width: 720px) {
-            .val-grid.cols-5 .val-box { font-size: 12px; }
-            .val-grid.cols-3 .val-box { font-size: 16.5px; }
-        }
-        .val-box.pos { background: var(--green-bg); color: var(--green); }
-        .val-box.neg { background: var(--red-bg); color: var(--red); }
-
-        /* Futures Below: larger readable numbers & generous spacing */
-        .fut-sec {
-            border-top: 1px solid #e2e8f0; padding: 12px;
-            background: #f8fafc; display: flex; flex-direction: column; gap: 10px;
-        }
-        .fut-list { display: flex; flex-direction: column; gap: 8px; }
-        .fut-box {
-            background: #fff; border: 1px solid #e2e8f0; border-radius: 9px;
-            padding: 10px 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.02);
-        }
-        .fut-top {
-            display: flex; justify-content: space-between; align-items: center;
-            font-size: 13px; font-weight: 800; color: var(--text);
-        }
-        .fut-ltp { font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 800; }
-        .fut-bar {
-            height: 6px; background: #e2e8f0; border-radius: 3px;
-            overflow: hidden; display: flex; margin: 8px 0 7px;
-        }
-        .fut-bs {
-            display: flex; justify-content: space-between;
-            font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700; color: #475569;
-        }
-
-        /* Stocks Data Panel (Top weighted stocks - Overall / Buyers) */
-        .stk-card {
-            display: none; flex-direction: column; background: var(--card);
-            border: 1px solid var(--border); border-radius: 12px; margin: 10px 10px 0;
-            box-shadow: 0 3px 12px rgba(15, 23, 42, 0.05); overflow: hidden;
-        }
-        @media (min-width: 720px) { .stk-card { margin: 16px 16px 0; max-width: 560px; } }
-        .stk-head {
-            display: flex; align-items: center; gap: 8px; padding: 9px 12px;
-            background: #fafbfc; border-bottom: 1px solid #eef2f6;
-        }
-        .stk-card.min .stk-head { border-bottom: none; }
-        .stk-title { font-weight: 800; font-size: 13px; letter-spacing: 0.3px; white-space: nowrap; }
-        .stk-meta {
-            font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: var(--muted);
-            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
-        }
-        .stk-actions { margin-left: auto; display: flex; gap: 6px; flex-shrink: 0; }
-        .stk-ic {
-            width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--border);
-            background: #fff; color: var(--muted); font-size: 13px; font-weight: 800; cursor: pointer;
-            display: inline-flex; align-items: center; justify-content: center; padding: 0;
-        }
-        .stk-ic:active { transform: scale(0.95); }
-        .stk-body { display: flex; flex-direction: column; gap: 10px; padding: 10px 10px 12px; }
-        .stk-card.min .stk-body { display: none; }
-        .stk-ctrl { display: flex; gap: 8px; flex-wrap: wrap; }
-        .stk-seg { display: flex; flex: 1 1 140px; background: #eef1f5; padding: 3px; border-radius: 9px; gap: 3px; }
-        .stk-seg button {
-            flex: 1; border: none; background: transparent; color: #64748b; padding: 8px 4px;
-            border-radius: 7px; font-size: 11px; font-weight: 800; cursor: pointer;
-            font-family: 'Inter', sans-serif; white-space: nowrap;
-        }
-        .stk-seg button.on { background: #fff; color: var(--accent); box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-        .stk-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-        .stk-row {
-            display: grid; grid-template-columns: minmax(72px, 1.5fr) repeat(5, minmax(46px, 1fr));
-            align-items: stretch; min-width: 320px; border-bottom: 1px solid #f1f5f9;
-            font-family: 'JetBrains Mono', monospace;
-        }
-        .stk-row.h { background: #f8fafc; border-radius: 7px; border-bottom: none; margin-bottom: 2px; }
-        .stk-row.h .stk-c { font-size: 10px; font-weight: 800; color: #64748b; padding: 7px 2px; justify-content: center; }
-        .stk-row.h .stk-c:first-child { justify-content: flex-start; padding-left: 6px; }
-        .stk-c { display: flex; align-items: center; justify-content: center; min-width: 0; padding: 0 1px; height: 34px; }
-        .stk-sym { justify-content: flex-start; flex-direction: column; align-items: flex-start; gap: 1px; padding-left: 6px; }
-        .stk-sym b { font-family: 'Inter', sans-serif; font-size: 11.5px; font-weight: 800; line-height: 1.1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .stk-sym small { font-size: 9px; font-weight: 700; color: #94a3b8; line-height: 1; }
-        .stk-v {
-            font-size: clamp(10px, 2.9vw, 11.5px); font-weight: 800; letter-spacing: -0.4px;
-            white-space: nowrap; font-variant-numeric: tabular-nums;
-        }
-        .stk-v.pos { color: var(--green); }
-        .stk-v.neg { color: var(--red); }
-        .stk-v.na { color: #cbd5e1; font-weight: 600; }
-        .stk-msg { padding: 22px 10px; text-align: center; font-size: 12px; font-weight: 700; color: var(--muted); }
-        @media (max-width: 420px) {
-            .top-actions { gap: 7px; }
-            .pill-btn { padding: 7px 9px; }
-            .nav-sep { display: none; }
-        }
-
-        /* Add / Search Sheet Modal */
-        .modal {
-            position: fixed; inset: 0; background: rgba(15, 23, 42, 0.52);
-            backdrop-filter: blur(2px); z-index: 200;
-            display: none; align-items: flex-end; justify-content: center;
-        }
-        @media (min-width: 600px) { .modal { align-items: center; padding: 16px; } }
-        .sheet {
-            background: #fff; width: 100%; max-width: 440px;
-            border-radius: 18px 18px 0 0; padding: 16px;
-            max-height: 85dvh; display: flex; flex-direction: column; gap: 12px;
-            box-shadow: 0 -10px 30px rgba(0,0,0,0.18);
-        }
-        @media (min-width: 600px) { .sheet { border-radius: 16px; } }
-        .sheet-head {
-            display: flex; justify-content: space-between; align-items: center;
-            font-weight: 800; font-size: 15px;
-        }
-        .sheet-close {
-            border: none; background: #f1f5f9; width: 28px; height: 28px; border-radius: 8px;
-            font-weight: 800; color: var(--muted); cursor: pointer;
-        }
-        .search-inp {
-            width: 100%; padding: 11px 12px; border: 1.5px solid var(--border);
-            border-radius: 10px; font-family: 'JetBrains Mono', monospace;
-            font-weight: 700; font-size: 14px; outline: none; background: #f8fafc;
-        }
-        .search-inp:focus { border-color: var(--accent); background: #fff; }
-        .quick-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-        .q-chip {
-            border: 1px solid var(--border); background: #f8fafc; color: var(--text);
-            padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 800; cursor: pointer;
-        }
-        .q-chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-
-        .res-list { overflow-y: auto; max-height: 210px; border: 1px solid var(--border); border-radius: 10px; }
-        .res-row {
-            padding: 10px 12px; border-bottom: 1px solid #f1f5f9;
-            display: flex; justify-content: space-between; align-items: center;
-            cursor: pointer; font-size: 13px; font-weight: 700;
-        }
-        .res-row:last-child { border-bottom: none; }
-        .res-row:hover { background: #f8fafc; }
-
-        .exp-select-grid {
-            display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
-            max-height: 220px; overflow-y: auto;
-        }
-        .exp-opt {
-            padding: 10px 6px; border: 1.5px solid var(--border); border-radius: 9px;
-            text-align: center; font-size: 12px; font-weight: 800; cursor: pointer;
-            background: #f8fafc; color: var(--text);
-        }
-        .exp-opt.sel { background: var(--accent); border-color: var(--accent); color: #fff; }
-
-        .sheet-cta {
-            width: 100%; padding: 12px; border: none; border-radius: 10px;
-            background: var(--accent); color: #fff; font-weight: 800; font-size: 13px; cursor: pointer;
-        }
-
-        /* Subtle Auto-Restart Pill */
-        .toast-pill {
-            display: none; position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
-            z-index: 150; background: #0f172a; color: #fff; padding: 7px 14px;
-            border-radius: 999px; font-size: 11px; font-weight: 700;
-            box-shadow: 0 8px 20px rgba(0,0,0,0.2); align-items: center; gap: 7px;
-        }
-        .toast-dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; }
-
-        /* Boot Loader */
-        .loader {
-            position: fixed; inset: 0; background: #fff; z-index: 999;
-            display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
-        }
-        .spinner {
-            width: 28px; height: 28px; border: 3px solid #e2e8f0; border-top-color: var(--accent);
-            border-radius: 50%; animation: spin 0.75s linear infinite;
-        }
-    </style>
-</head>
-<body>
-
-<div class="loader" id="loader">
-    <div class="spinner"></div>
-    <div id="loaderMsg" style="font-size:12px; font-weight:800; color:#475569; letter-spacing:0.6px;">CONNECTING...</div>
-</div>
-
-<header class="topbar">
-    <div class="brand-wrap">
-        <span class="live-dot" id="liveDot" title="Live Feed Status"></span>
-        <span class="brand">PRO FLOW</span>
-    </div>
-    <div class="top-actions">
-        <button class="pill-btn primary" onclick="openAddModal()">+ ADD</button>
-        <button class="pill-btn" id="btnStocks" onclick="stkToggleOpen()" title="Show / hide top stocks data">STOCKS</button>
-        <button class="icon-btn" id="btnRefresh" onclick="manualRefresh(false)" title="Refresh Feed">
-            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
-            </svg>
-        </button>
-        <div class="nav-sep"></div>
-        <button class="icon-btn" onclick="location.href='/logout'" title="Logout" style="color:var(--red);">
-            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/>
-            </svg>
-        </button>
-    </div>
-</header>
-
-<div class="tabs-strip" id="tabsStrip"></div>
-<section class="stk-card" id="stkCard">
-    <div class="stk-head">
-        <span class="stk-title">STOCKS DATA</span>
-        <span class="stk-meta" id="stkMeta">--</span>
-        <div class="stk-actions">
-            <button class="stk-ic" id="stkMinBtn" onclick="stkToggleMin()" title="Minimize / Expand">&#9652;</button>
-            <button class="stk-ic" onclick="stkToggleOpen()" title="Close">&#10005;</button>
-        </div>
-    </div>
-    <div class="stk-body">
-        <div class="stk-ctrl">
-            <div class="stk-seg">
-                <button id="stkI-NIFTY" onclick="stkSetIndex('NIFTY')">NIFTY</button>
-                <button id="stkI-BANKNIFTY" onclick="stkSetIndex('BANKNIFTY')">BANKNIFTY</button>
-            </div>
-            <div class="stk-seg">
-                <button id="stkF-o" onclick="stkSetFlow('o')">OVERALL</button>
-                <button id="stkF-a" onclick="stkSetFlow('a')">BUYERS</button>
-            </div>
-        </div>
-        <div class="stk-scroll" id="stkTable"><div class="stk-msg">Loading...</div></div>
-    </div>
-</section>
-<main class="board" id="board"></main>
-
-<div class="toast-pill" id="toastPill">
-    <span class="toast-dot"></span>
-    <span id="toastTxt">Refreshing...</span>
-</div>
-
-<!-- ADD SYMBOL & MULTI-EXPIRY MODAL -->
-<div class="modal" id="addModal" onclick="if(event.target===this) closeModal('addModal')">
-    <div class="sheet">
-        <div class="sheet-head">
-            <span>Add Symbol & Expiries</span>
-            <button class="sheet-close" onclick="closeModal('addModal')">✕</button>
-        </div>
-        <input type="text" class="search-inp" id="searchInp" placeholder="Search symbol (e.g. NIFTY, SBIN)..." autocomplete="off">
-        <div class="quick-chips">
-            <button class="q-chip" onclick="pickSymbol('NIFTY')">NIFTY</button>
-            <button class="q-chip" onclick="pickSymbol('BANKNIFTY')">BANKNIFTY</button>
-            <button class="q-chip" onclick="pickSymbol('SENSEX')">SENSEX</button>
-            <button class="q-chip" onclick="pickSymbol('FINNIFTY')">FINNIFTY</button>
-            <button class="q-chip" onclick="pickSymbol('MIDCPNIFTY')">MIDCPNIFTY</button>
-        </div>
-        <div class="res-list" id="resList" style="display:none;"></div>
-        <div id="expPickerWrap" style="display:none; flex-direction:column; gap:8px;">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <span id="pickedSymLabel" style="font-weight:800; font-size:13px;"></span>
-                <span style="font-size:11px; color:var(--muted); font-weight:600;">Select one or more expiries</span>
-            </div>
-            <div class="exp-select-grid" id="expSelectGrid"></div>
-            <button class="sheet-cta" onclick="confirmAddExpiries()">ADD SELECTED</button>
-        </div>
-    </div>
-</div>
-
-<!-- CHANGE EXPIRY MODAL (for existing card) -->
-<div class="modal" id="expModal" onclick="if(event.target===this) closeModal('expModal')">
-    <div class="sheet">
-        <div class="sheet-head">
-            <span id="expModalTitle">Select Expiry</span>
-            <button class="sheet-close" onclick="closeModal('expModal')">✕</button>
-        </div>
-        <div class="exp-select-grid" id="expModalGrid"></div>
-    </div>
-</div>
-
-<script>
-    // Fixed Aggregate Flow Sections:
-    // 1. Sellers Difference (5 ranges) -> 1 line
-    // 2. OVERALL (7 ranges) -> 3 lines (3, 3, 1)
-    // 3. Buyer Difference (6 ranges) -> 2 lines (3, 3)
-    const FLOW_SECTIONS = [
-        { key: 'sdiff', title: 'Sellers Difference', formula: 'PS - CS', ranges: [4, 7, 10, 30, 40], colsClass: 'cols-5' },
-        { key: 'overall', title: 'OVERALL', formula: 'CB + PS - (PB + CS)', ranges: [2, 3, 4, 7, 10, 30, 40], colsClass: 'cols-3' },
-        { key: 'bdiff', title: 'Buyer Difference', formula: 'CB - PB', ranges: [4, 7, 10, 30, 40, 50], colsClass: 'cols-3' }
-    ];
-    const MAX_RANGE_NEEDED = 50;
-    const STORAGE_KEY = 'proflow_layout_v2';
-    const TAB_STORAGE_KEY = 'proflow_tab_v2';
-
-    // Each card saves: { id, root, expIdx, refIdx }
-    // expIdx (0 = current expiry, 1 = next expiry...) automatically rolls forward when old expiry expires!
-    let CARDS = [];
-    let ACTIVE_TAB = localStorage.getItem(TAB_STORAGE_KEY) || 'ALL';
-    let CHAIN_CACHE = {};      // root -> { spot, exch, items, futs, exps }
-    let CARD_SPOT = {};        // card.id -> number
-    let LAST_MASTER_VER = 0;
-
-    let POLLER = null;
-    let IS_POLLING = false;
-    let SEARCH_TIMER = null;
-
-    let PICKED_ROOT = '';
-    let PICKED_INDICES = new Set();
-    let EDIT_CARD_ID = null;
-
-    let EMPTY_SINCE = {};
-    let LAST_AUTO_RST = 0;
-
-    window.onload = () => {
-        loadSavedCards();
-        const inp = document.getElementById('searchInp');
-        inp.addEventListener('input', (e) => {
-            clearTimeout(SEARCH_TIMER);
-            SEARCH_TIMER = setTimeout(() => doSearch(e.target.value), 250);
-        });
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') watchMasterUpdate();
-        });
-        stkInit();
-        checkStatus();
-    };
-
-    function loadSavedCards() {
-        try {
-            const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-            if (Array.isArray(raw) && raw.length > 0) {
-                CARDS = raw.map(c => ({
-                    id: c.id || ('c_' + Date.now() + Math.random().toString(36).slice(2, 5)),
-                    root: String(c.root || 'NIFTY').toUpperCase(),
-                    expIdx: (typeof c.expIdx === 'number' && c.expIdx >= 0) ? c.expIdx : 0,
-                    refIdx: (typeof c.refIdx === 'number' && c.refIdx >= 0) ? c.refIdx : 0
-                }));
-                if (ACTIVE_TAB !== 'ALL' && !CARDS.some(c => c.id === ACTIVE_TAB)) {
-                    ACTIVE_TAB = 'ALL';
-                }
-                return;
-            }
-        } catch (e) {}
-        CARDS = [{ id: 'c_default', root: 'NIFTY', expIdx: 0, refIdx: 0 }];
-        ACTIVE_TAB = 'ALL';
-    }
-
-    function saveLayout() {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(CARDS));
-            localStorage.setItem(TAB_STORAGE_KEY, ACTIVE_TAB);
-        } catch (e) {}
-    }
-
-    function istTodayStartSec() {
-        const nowIstMs = Date.now() + 19800000;
-        const d = new Date(nowIstMs);
-        d.setUTCHours(0, 0, 0, 0);
-        return Math.floor((d.getTime() - 19800000) / 1000);
-    }
-
-    async function checkStatus() {
-        try {
-            const res = await fetch('/api/status');
-            const st = await res.json();
-            if (st.ready) {
-                document.getElementById('loader').style.display = 'none';
-                LAST_MASTER_VER = st.master_ver || 0;
-                await initBoard();
-                startPoller();
-                setInterval(watchMasterUpdate, 15000);
-            } else {
-                document.getElementById('loaderMsg').innerText = (st.message || 'LOADING...').toUpperCase();
-                setTimeout(checkStatus, 1800);
-            }
-        } catch (e) {
-            setTimeout(checkStatus, 2000);
-        }
-    }
-
-    async function watchMasterUpdate() {
-        try {
-            const res = await fetch('/api/status');
-            const st = await res.json();
-            if (st.ready && st.master_ver && st.master_ver !== LAST_MASTER_VER) {
-                LAST_MASTER_VER = st.master_ver;
-                CHAIN_CACHE = {};
-                await initBoard();
-            }
-        } catch (e) {}
-    }
-
-    async function fetchChain(root) {
-        if (CHAIN_CACHE[root]) return CHAIN_CACHE[root];
-        const res = await fetch(`/api/chain?symbol=${encodeURIComponent(root)}`);
-        if (!res.ok) return null;
-        const data = await res.json();
-        const items = data.items || [];
-        const futs = items.filter(x => x.t === 'FUT').sort((a, b) => a.e - b.e).slice(0, 3);
-        const todayStart = istTodayStartSec();
-        const allOptExps = [...new Set(items.filter(x => x.t === 'CE' || x.t === 'PE').map(x => x.e))].sort((a, b) => a - b);
-        const validExps = allOptExps.filter(ts => ts >= todayStart);
-
-        const parsed = {
-            spot: data.spot || '',
-            exch: data.exch || 'NSE',
-            items,
-            futs,
-            exps: validExps.length ? validExps : allOptExps
-        };
-        CHAIN_CACHE[root] = parsed;
-        return parsed;
-    }
-
-    function getCardExpiry(card, ch) {
-        if (!ch || !ch.exps.length) return 0;
-        const idx = Math.min(Math.max(0, card.expIdx || 0), ch.exps.length - 1);
-        return ch.exps[idx];
-    }
-
-    function getCardRefs(ch) {
-        const refs = [];
-        if (ch.spot) refs.push({ sym: ch.spot, label: 'SPOT' });
-        ch.futs.forEach((f, i) => refs.push({ sym: f.s, label: i === 0 ? 'FUT' : `${fmtExp(f.e)} FUT` }));
-        return refs;
-    }
-
-    function getCardRef(card, ch) {
-        if (!ch) return { sym: '', label: 'SPOT' };
-        const refs = getCardRefs(ch);
-        if (!refs.length) return { sym: '', label: 'SPOT' };
-        const idx = Math.min(Math.max(0, card.refIdx || 0), refs.length - 1);
-        return refs[idx];
-    }
-
-    async function initBoard() {
-        for (const card of CARDS) {
-            const ch = await fetchChain(card.root);
-            if (!ch) continue;
-            if (ch.exps.length > 0 && card.expIdx >= ch.exps.length) {
-                card.expIdx = ch.exps.length - 1;
-            }
-        }
-        saveLayout();
-        renderTabs();
-        renderBoard();
-        pollData();
-    }
-
-    function fmtExp(ts) {
-        if (!ts) return '--';
-        return new Date(ts * 1000).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' }).toUpperCase();
-    }
-
-    function renderTabs() {
-        const strip = document.getElementById('tabsStrip');
-        if (CARDS.length <= 1) {
-            strip.style.display = 'none';
-            ACTIVE_TAB = 'ALL';
-            return;
-        }
-        strip.style.display = 'flex';
-        let html = `<button class="tab-chip ${ACTIVE_TAB === 'ALL' ? 'active' : ''}" onclick="setTab('ALL')">ALL (${CARDS.length})</button>`;
-        CARDS.forEach(c => {
-            const ch = CHAIN_CACHE[c.root];
-            const expTs = getCardExpiry(c, ch);
-            html += `<button class="tab-chip ${ACTIVE_TAB === c.id ? 'active' : ''}" onclick="setTab('${c.id}')">${c.root} · ${fmtExp(expTs)}</button>`;
-        });
-        strip.innerHTML = html;
-    }
-
-    function setTab(id) {
-        ACTIVE_TAB = id;
-        saveLayout();
-        renderTabs();
-        renderBoard();
-    }
-
-    function renderBoard() {
-        const board = document.getElementById('board');
-        const visible = ACTIVE_TAB === 'ALL' ? CARDS : CARDS.filter(c => c.id === ACTIVE_TAB);
-        if (visible.length === 0) {
-            board.innerHTML = `<div style="text-align:center; padding:40px; color:var(--muted); font-weight:700;">Tap + ADD to add a symbol</div>`;
-            return;
-        }
-
-        const futShown = new Set();
-        board.innerHTML = visible.map(card => {
-            const showFut = !futShown.has(card.root);
-            futShown.add(card.root);
-            const ch = CHAIN_CACHE[card.root];
-            const exch = ch ? ch.exch : 'NSE';
-            const expTs = getCardExpiry(card, ch);
-            const expTxt = fmtExp(expTs);
-            const refObj = getCardRef(card, ch);
-
-            const flowHTML = FLOW_SECTIONS.map(sec => {
-                const boxes = sec.ranges.map((_, rIdx) => `<div class="val-box" id="v-${card.id}-${sec.key}-${rIdx}">0</div>`).join('');
-                return `
-                <div class="flow-sec">
-                    <div class="flow-title">${sec.title}</div>
-                    <div class="val-grid ${sec.colsClass}">${boxes}</div>
-                </div>`;
-            }).join('');
-
-            return `
-            <section class="sym-card" id="card-${card.id}">
-                <div class="card-head">
-                    <div class="card-title-grp">
-                        <span class="sym-name">${card.root}</span>
-                        <span class="exch-tag ${exch}">${exch}</span>
-                        <button class="exp-pill" onclick="openExpModal('${card.id}')">${expTxt} ▾</button>
-                        <button class="add-exp-mini" onclick="quickAddExpiry('${card.root}')" title="Add another expiry of ${card.root}">+ EXP</button>
-                    </div>
-                    <div class="card-right-grp">
-                        <button class="spot-btn" onclick="cycleRef('${card.id}')" title="Tap to switch Spot / Fut">
-                            <span class="spot-lbl" id="rl-${card.id}">${refObj.label}</span>
-                            <span class="spot-val" id="sp-${card.id}">${CARD_SPOT[card.id] ? CARD_SPOT[card.id].toFixed(2) : '--'}</span>
-                        </button>
-                        ${CARDS.length > 1 ? `<button class="rm-btn" onclick="removeCard('${card.id}')" title="Remove">×</button>` : ''}
-                    </div>
-                </div>
-                <div class="flow-body">${flowHTML}</div>
-                ${showFut ? `
-                <div class="fut-sec" id="fut-${card.id}">
-                    <div class="flow-title">FUTURES CONTRACTS</div>
-                    <div class="fut-list" id="futgrid-${card.id}">
-                        <div style="font-size:12px; color:var(--muted);">Waiting for futures...</div>
-                    </div>
-                </div>` : ''}
-            </section>`;
-        }).join('');
-    }
-
-    function cycleRef(cardId) {
-        const card = CARDS.find(c => c.id === cardId);
-        if (!card) return;
-        const ch = CHAIN_CACHE[card.root];
-        if (!ch) return;
-        const refs = getCardRefs(ch);
-        if (refs.length <= 1) return;
-        card.refIdx = ((card.refIdx || 0) + 1) % refs.length;
-        CARD_SPOT[card.id] = 0;
-        saveLayout();
-        renderBoard();
-        pollData();
-    }
-
-    function removeCard(cardId) {
-        if (CARDS.length <= 1) return;
-        CARDS = CARDS.filter(c => c.id !== cardId);
-        delete CARD_SPOT[cardId];
-        delete EMPTY_SINCE[cardId];
-        if (ACTIVE_TAB === cardId) ACTIVE_TAB = 'ALL';
-        saveLayout();
-        renderTabs();
-        renderBoard();
-        pollData();
-    }
-
-    // ==================================================================
-    // ADD SYMBOL & MULTI-EXPIRY PICKER
-    // ==================================================================
-    function openAddModal() {
-        PICKED_ROOT = '';
-        PICKED_INDICES.clear();
-        document.getElementById('searchInp').value = '';
-        document.getElementById('resList').style.display = 'none';
-        document.getElementById('expPickerWrap').style.display = 'none';
-        document.querySelectorAll('.q-chip').forEach(b => b.classList.remove('on'));
-        document.getElementById('addModal').style.display = 'flex';
-        setTimeout(() => document.getElementById('searchInp').focus(), 100);
-    }
-
-    function quickAddExpiry(root) {
-        openAddModal();
-        pickSymbol(root);
-    }
-
-    function closeModal(id) {
-        document.getElementById(id).style.display = 'none';
-    }
-
-    async function doSearch(q) {
-        const box = document.getElementById('resList');
-        if (!q || q.trim().length < 1) {
-            box.style.display = 'none';
-            return;
-        }
-        try {
-            const res = await fetch(`/api/search?q=${encodeURIComponent(q.trim())}`);
-            if (res.status === 401) { location.reload(); return; }
-            const data = await res.json();
-            if (!data.length) {
-                box.innerHTML = `<div style="padding:12px; text-align:center; font-size:12px; color:var(--muted);">No matches</div>`;
-                box.style.display = 'block';
-                return;
-            }
-            box.innerHTML = data.map(it => `
-                <div class="res-row" onclick="pickSymbol('${it.root}')">
-                    <span>${it.name} <small style="color:var(--muted); font-weight:600;">(${it.root})</small></span>
-                    <span class="exch-tag ${it.exch}">${it.exch}</span>
-                </div>
-            `).join('');
-            box.style.display = 'block';
-        } catch (e) {}
-    }
-
-    async function pickSymbol(root) {
-        PICKED_ROOT = root;
-        PICKED_INDICES.clear();
-        document.getElementById('resList').style.display = 'none';
-        document.getElementById('searchInp').value = root;
-        document.querySelectorAll('.q-chip').forEach(b => b.classList.toggle('on', b.innerText === root));
-
-        const ch = await fetchChain(root);
-        if (!ch || !ch.exps.length) return;
-
-        const openIdxs = new Set(CARDS.filter(c => c.root === root).map(c => c.expIdx));
-        let nextIdx = ch.exps.findIndex((_, idx) => !openIdxs.has(idx));
-        if (nextIdx === -1) nextIdx = 0;
-        PICKED_INDICES.add(nextIdx);
-
-        document.getElementById('pickedSymLabel').innerText = `${root} (${ch.exch})`;
-        renderExpPicker(ch.exps, openIdxs);
-        document.getElementById('expPickerWrap').style.display = 'flex';
-    }
-
-    function renderExpPicker(exps, openIdxs) {
-        const grid = document.getElementById('expSelectGrid');
-        grid.innerHTML = exps.map((ts, idx) => {
-            const isSel = PICKED_INDICES.has(idx);
-            const isOpen = openIdxs.has(idx);
-            return `<div class="exp-opt ${isSel ? 'sel' : ''}" onclick="togglePickedExp(${idx})">
-                ${fmtExp(ts)}${isOpen ? ' ✓' : ''}
-            </div>`;
-        }).join('');
-    }
-
-    function togglePickedExp(idx) {
-        if (PICKED_INDICES.has(idx)) PICKED_INDICES.delete(idx);
-        else PICKED_INDICES.add(idx);
-        const ch = CHAIN_CACHE[PICKED_ROOT];
-        const openIdxs = new Set(CARDS.filter(c => c.root === PICKED_ROOT).map(c => c.expIdx));
-        if (ch) renderExpPicker(ch.exps, openIdxs);
-    }
-
-    async function confirmAddExpiries() {
-        if (!PICKED_ROOT || PICKED_INDICES.size === 0) return;
-        const ch = await fetchChain(PICKED_ROOT);
-        if (!ch) return;
-
-        const sortedIdxs = [...PICKED_INDICES].sort((a, b) => a - b);
-        sortedIdxs.forEach(expIdx => {
-            const exists = CARDS.find(c => c.root === PICKED_ROOT && c.expIdx === expIdx);
-            if (!exists) {
-                CARDS.push({
-                    id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-                    root: PICKED_ROOT,
-                    expIdx,
-                    refIdx: 0
-                });
-            }
-        });
-
-        ACTIVE_TAB = 'ALL';
-        saveLayout();
-        closeModal('addModal');
-        renderTabs();
-        renderBoard();
-        pollData();
-    }
-
-    async function openExpModal(cardId) {
-        const card = CARDS.find(c => c.id === cardId);
-        if (!card) return;
-        EDIT_CARD_ID = cardId;
-        const ch = await fetchChain(card.root);
-        if (!ch) return;
-
-        document.getElementById('expModalTitle').innerText = `${card.root} Expiry`;
-        document.getElementById('expModalGrid').innerHTML = ch.exps.map((ts, idx) => `
-            <div class="exp-opt ${idx === card.expIdx ? 'sel' : ''}" onclick="changeCardExp(${idx})">${fmtExp(ts)}</div>
-        `).join('');
-        document.getElementById('expModal').style.display = 'flex';
-    }
-
-    function changeCardExp(idx) {
-        const card = CARDS.find(c => c.id === EDIT_CARD_ID);
-        if (card) {
-            card.expIdx = idx;
-            delete EMPTY_SINCE[card.id];
-            saveLayout();
-            renderTabs();
-            renderBoard();
-            pollData();
-        }
-        closeModal('expModal');
-    }
-
-    // ==================================================================
-    // POLLING & CALCULATION (EXACT SAME LOGIC)
-    // ==================================================================
-    function startPoller() {
-        if (POLLER) clearInterval(POLLER);
-        POLLER = setInterval(pollData, 1500);
-        pollData();
-    }
-
-    async function pollData() {
-        if (IS_POLLING || CARDS.length === 0) return;
-        IS_POLLING = true;
-
-        try {
-            const keysSet = new Set();
-            const cardPlans = [];
-
-            for (const card of CARDS) {
-                const ch = CHAIN_CACHE[card.root];
-                if (!ch) continue;
-                const refObj = getCardRef(card, ch);
-                if (refObj.sym) keysSet.add(refObj.sym);
-                ch.futs.forEach(f => keysSet.add(f.s));
-
-                const expTs = getCardExpiry(card, ch);
-                const opts = ch.items.filter(x => x.e === expTs && (x.t === 'CE' || x.t === 'PE'));
-                const kList = [...new Set(opts.map(x => x.k))].sort((a, b) => a - b);
-
-                if (kList.length > 0) {
-                    const sp = CARD_SPOT[card.id] || 0;
-                    const refPrice = sp > 0 ? sp : kList[Math.floor(kList.length / 2)];
-                    let selK = kList.find(k => k >= refPrice);
-                    if (selK === undefined) selK = kList[kList.length - 1];
-                    const atmIdx = kList.indexOf(selK);
-
-                    const rStart = Math.max(0, atmIdx - MAX_RANGE_NEEDED);
-                    const rEnd = Math.min(kList.length, atmIdx + MAX_RANGE_NEEDED + 1);
-                    const neededKs = new Set(kList.slice(rStart, rEnd));
-
-                    opts.forEach(o => {
-                        if (neededKs.has(o.k)) keysSet.add(o.s);
-                    });
-                }
-                cardPlans.push({ card, ch, refSym: refObj.sym, opts, kList });
-            }
-
-            const keys = [...keysSet].filter(Boolean);
-            if (!keys.length) return;
-
-            const res = await fetch('/api/live_data', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ keys })
-            });
-
-            if (res.status === 401) { location.reload(); return; }
-            const json = await res.json();
-            const dot = document.getElementById('liveDot');
-
-            if (json.status === 'success') {
-                if (json.ws_connected) { dot.classList.add('on'); dot.classList.remove('err'); }
-                else { dot.classList.remove('on'); dot.classList.add('err'); }
-                updateCardsUI(cardPlans, json.data || {});
-            } else {
-                dot.classList.remove('on'); dot.classList.add('err');
-            }
-        } catch (e) {
-            const dot = document.getElementById('liveDot');
-            dot.classList.remove('on'); dot.classList.add('err');
-        } finally {
-            IS_POLLING = false;
-        }
-    }
-
-    function evaluateFormula(formula, vars) {
-        if (formula === 'PS - CS') return (vars.PS || 0) - (vars.CS || 0);
-        if (formula === 'CB + PS - (PB + CS)') return (vars.CB || 0) + (vars.PS || 0) - ((vars.PB || 0) + (vars.CS || 0));
-        if (formula === 'CB - PB') return (vars.CB || 0) - (vars.PB || 0);
-        return 0;
-    }
-
-    function updateCardsUI(cardPlans, tokenMap) {
-        let anyMissing = false;
-        const now = Date.now();
-
-        for (const { card, ch, refSym, opts } of cardPlans) {
-            const refD = refSym ? tokenMap[refSym] : null;
-            if (refD && refD.last_price > 0) {
-                CARD_SPOT[card.id] = refD.last_price;
-                const spEl = document.getElementById(`sp-${card.id}`);
-                if (spEl) spEl.innerText = refD.last_price.toFixed(2);
-            }
-            const spotPrice = CARD_SPOT[card.id] || 0;
-
-            const rowData = {};
-            let hasOptData = false;
-            for (const o of opts) {
-                const d = tokenMap[o.s];
-                if (!d) continue;
-                if (d.last_price > 0 || d.total_buy_quantity > 0 || d.total_sell_quantity > 0 || d.oi > 0) {
-                    hasOptData = true;
-                }
-                if (!rowData[o.k]) rowData[o.k] = { CS: 0, CB: 0, PS: 0, PB: 0 };
-                if (o.t === 'CE') {
-                    rowData[o.k].CS = d.total_sell_quantity || 0;
-                    rowData[o.k].CB = d.total_buy_quantity || 0;
-                } else if (o.t === 'PE') {
-                    rowData[o.k].PS = d.total_sell_quantity || 0;
-                    rowData[o.k].PB = d.total_buy_quantity || 0;
-                }
-            }
-
-            if (opts.length > 0 && !hasOptData) {
-                if (!EMPTY_SINCE[card.id]) EMPTY_SINCE[card.id] = now;
-                if (now - EMPTY_SINCE[card.id] > 4500) anyMissing = true;
-            } else {
-                delete EMPTY_SINCE[card.id];
-            }
-
-            if (spotPrice > 0) {
-                const kList = Object.keys(rowData).map(parseFloat).sort((a, b) => a - b);
-                const lowers = kList.filter(k => k < spotPrice);
-                const uppers = kList.filter(k => k >= spotPrice);
-
-                FLOW_SECTIONS.forEach(sec => {
-                    sec.ranges.forEach((rng, rIdx) => {
-                        const el = document.getElementById(`v-${card.id}-${sec.key}-${rIdx}`);
-                        if (!el) return;
-                        const selLow = lowers.slice(-rng);
-                        const selHigh = uppers.slice(0, rng);
-                        const targetStrikes = [...selLow, ...selHigh];
-
-                        let total = 0;
-                        for (const k of targetStrikes) {
-                            if (rowData[k]) total += evaluateFormula(sec.formula, rowData[k]);
-                        }
-                        el.innerText = (total > 0 ? '+' : '') + fmt(total);
-                        el.className = 'val-box ' + (total >= 0 ? 'pos' : 'neg');
-                    });
-                });
-            }
-
-            const futGrid = document.getElementById(`futgrid-${card.id}`);
-            if (futGrid && ch.futs.length > 0) {
-                const futHTML = ch.futs.map(f => {
-                    const d = tokenMap[f.s];
-                    if (!d) return '';
-                    const b = d.total_buy_quantity || 0;
-                    const s = d.total_sell_quantity || 0;
-                    const chg = d.net_change || 0;
-                    const pct = ((b + s) > 0) ? (b / (b + s)) * 100 : 50;
-                    return `
-                    <div class="fut-box">
-                        <div class="fut-top">
-                            <span>${fmtExp(f.e)} FUT</span>
-                            <span class="fut-ltp" style="color:${chg >= 0 ? 'var(--green)' : 'var(--red)'}">${d.last_price}</span>
-                        </div>
-                        <div class="fut-bar">
-                            <div style="width:${pct}%; background:var(--green);"></div>
-                            <div style="width:${100 - pct}%; background:var(--red);"></div>
-                        </div>
-                        <div class="fut-bs">
-                            <span>B: ${fmt(b)}</span>
-                            <span>S: ${fmt(s)}</span>
-                        </div>
-                    </div>`;
-                }).join('');
-                if (futHTML) futGrid.innerHTML = futHTML;
-            } else if (futGrid && ch.futs.length === 0) {
-                const futSec = document.getElementById(`fut-${card.id}`);
-                if (futSec) futSec.style.display = 'none';
-            }
-        }
-
-        if (anyMissing && (now - LAST_AUTO_RST > 120000)) {
-            LAST_AUTO_RST = now;
-            manualRefresh(true);
-        }
-    }
-
-    function fmt(n) {
-        if (!n) return '0';
-        const abs = Math.abs(n);
-        if (abs >= 10000000) return (n / 10000000).toFixed(2) + 'Cr';
-        if (abs >= 100000) return (n / 100000).toFixed(2) + 'L';
-        if (abs >= 1000) return (n / 1000).toFixed(1) + 'k';
-        if (abs < 1000 && !Number.isInteger(n)) return n.toFixed(2);
-        return n.toLocaleString('en-IN');
-    }
-
-    async function manualRefresh(silent = false) {
-        const btn = document.getElementById('btnRefresh');
-        if (btn) btn.classList.add('spin');
-        showToast(silent ? 'Auto-refreshing feed...' : 'Refreshing feed...');
-        try {
-            await fetch('/api/restart', { method: 'POST' });
-            setTimeout(() => { pollData(); }, 900);
-        } catch (e) {}
-        finally {
-            setTimeout(() => { if (btn) btn.classList.remove('spin'); }, 900);
-        }
-    }
-
-    let TOAST_TIMER = null;
-    function showToast(msg) {
-        const pill = document.getElementById('toastPill');
-        document.getElementById('toastTxt').innerText = msg;
-        pill.style.display = 'flex';
-        clearTimeout(TOAST_TIMER);
-        TOAST_TIMER = setTimeout(() => { pill.style.display = 'none'; }, 2200);
-    }
-
-    // ==================================================================
-    // STOCKS DATA PANEL (NIFTY top 7 / BANKNIFTY top 5 -> OVERALL / BUYERS)
-    // ==================================================================
-    const STK_KEY = 'proflow_stocks_v1';
-    let STK = { open: false, min: false, index: 'NIFTY', flow: 'o' };
-    let STK_DATA = {};
-    let STK_MSG = {};
-    let STK_BUSY = false;
-    let STK_LAST_HTML = '';
-
-    function stkInit() {
-        try { Object.assign(STK, JSON.parse(localStorage.getItem(STK_KEY) || '{}')); } catch (e) {}
-        if (!['NIFTY', 'BANKNIFTY'].includes(STK.index)) STK.index = 'NIFTY';
-        if (!['o', 'a'].includes(STK.flow)) STK.flow = 'o';
-        stkApply();
-        setInterval(stkPoll, 1500);
-        stkPoll();
-    }
-
-    function stkSave() {
-        try { localStorage.setItem(STK_KEY, JSON.stringify(STK)); } catch (e) {}
-    }
-
-    function stkApply() {
-        const card = document.getElementById('stkCard');
-        card.style.display = STK.open ? 'flex' : 'none';
-        card.classList.toggle('min', !!STK.min);
-        document.getElementById('stkMinBtn').innerHTML = STK.min ? '&#9662;' : '&#9652;';
-        document.getElementById('btnStocks').classList.toggle('primary', !!STK.open);
-        ['NIFTY', 'BANKNIFTY'].forEach(i => document.getElementById('stkI-' + i).classList.toggle('on', STK.index === i));
-        ['o', 'a'].forEach(f => document.getElementById('stkF-' + f).classList.toggle('on', STK.flow === f));
-        stkRender();
-    }
-
-    function stkToggleOpen() {
-        STK.open = !STK.open;
-        if (STK.open) STK.min = false;
-        stkSave(); stkApply();
-        if (STK.open) stkPoll();
-    }
-
-    function stkToggleMin() {
-        STK.min = !STK.min;
-        stkSave(); stkApply();
-        if (!STK.min) stkPoll();
-    }
-
-    function stkSetIndex(i) {
-        if (STK.index === i) return;
-        STK.index = i;
-        STK_LAST_HTML = '';
-        stkSave(); stkApply();
-        stkPoll();
-    }
-
-    function stkSetFlow(f) {
-        if (STK.flow === f) return;
-        STK.flow = f;
-        STK_LAST_HTML = '';
-        stkSave(); stkApply();
-    }
-
-    function stkFmt(n) {
-        const a = Math.abs(n);
-        if (a >= 10000000) return (n / 10000000).toFixed(2) + 'Cr';
-        if (a >= 100000) return (n / 100000).toFixed(2) + 'L';
-        if (a >= 1000) return (n / 1000).toFixed(1) + 'k';
-        return String(Math.round(n));
-    }
-
-    function stkRender() {
-        const box = document.getElementById('stkTable');
-        const meta = document.getElementById('stkMeta');
-        if (!box) return;
-        const d = STK_DATA[STK.index];
-        const flowName = STK.flow === 'o' ? 'OVERALL' : 'BUYERS';
-        if (!d) {
-            meta.innerText = flowName;
-            const html = `<div class="stk-msg">${STK_MSG[STK.index] || 'Loading...'}</div>`;
-            if (html !== STK_LAST_HTML) { STK_LAST_HTML = html; box.innerHTML = html; }
-            return;
-        }
-        const rs = d.ranges || [1, 2, 3, 4, 5];
-        const stocks = d.stocks || [];
-        meta.innerText = `${d.label} · ${flowName}` + (d.expiry && d.expiry !== '--' ? ` · ${d.expiry}` : '');
-
-        const mx = rs.map(() => 0);
-        stocks.forEach(s => (s[STK.flow] || []).forEach((v, i) => {
-            if (v !== null && v !== undefined) mx[i] = Math.max(mx[i], Math.abs(v));
-        }));
-
-        let h = `<div class="stk-row h"><div class="stk-c">STOCK</div>${rs.map(r => `<div class="stk-c">±${r}</div>`).join('')}</div>`;
-        stocks.forEach(s => {
-            const vals = s[STK.flow] || [];
-            const symCol = s.spot ? (s.chp >= 0 ? 'var(--green)' : 'var(--red)') : 'var(--text)';
-            h += `<div class="stk-row" title="${s.r} · Spot ${s.spot || '--'} (${s.chp >= 0 ? '+' : ''}${s.chp}%) · ATM ${s.atm || '--'}">`;
-            h += `<div class="stk-c stk-sym"><b style="color:${symCol}">${s.r}</b><small>${Number(s.w).toFixed(1)}%</small></div>`;
-            rs.forEach((_, i) => {
-                const v = vals[i];
-                if (v === null || v === undefined) {
-                    h += `<div class="stk-c"><span class="stk-v na">--</span></div>`;
-                } else {
-                    const pct = mx[i] ? Math.min(100, Math.abs(v) / mx[i] * 100) : 0;
-                    const rgb = v >= 0 ? '0,200,83' : '213,0,0';
-                    const bg = `background:linear-gradient(to right, rgba(${rgb},0.20) ${pct}%, transparent ${pct}%);`;
-                    h += `<div class="stk-c" style="${bg}"><span class="stk-v ${v >= 0 ? 'pos' : 'neg'}">${v > 0 ? '+' : ''}${stkFmt(v)}</span></div>`;
-                }
-            });
-            h += `</div>`;
-        });
-        if (h !== STK_LAST_HTML) { STK_LAST_HTML = h; box.innerHTML = h; }
-    }
-
-    async function stkPoll() {
-        if (!STK.open || STK.min || STK_BUSY || document.hidden) return;
-        STK_BUSY = true;
-        const idx = STK.index;
-        try {
-            const res = await fetch('/api/stocks_data', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ index: idx })
-            });
-            if (res.status === 401) { location.reload(); return; }
-            const j = await res.json();
-            if (j.status === 'ok') { STK_DATA[idx] = j; delete STK_MSG[idx]; }
-            else if (j.status === 'wait') { STK_MSG[idx] = j.msg || 'Loading...'; }
-            if (idx === STK.index) stkRender();
-        } catch (e) {
-        } finally {
-            STK_BUSY = false;
-        }
-    }
-</script>
-</body>
-</html>
-"""
+def assign_ws():
+    cap_total = ANGEL_MAX_CONN * ANGEL_PER_CONN
+    size = lambda sp: len(sp["instruments"])
+    order = sorted(range(len(BUCKET_SPECS)), key=lambda i: (BUCKET_SPECS[i]["prio"], i))
+    kept, used, dropped = [], 0, []
+    for i in order:
+        n = size(BUCKET_SPECS[i])
+        if used + n <= cap_total:
+            kept.append(i)
+            used += n
+        else:
+            dropped.append(i)
+    groups = {}
+    for i in kept:
+        groups.setdefault(BUCKET_SPECS[i]["root"], []).append(i)
+
+    load = [0] * ANGEL_MAX_CONN
+    place = {}
+
+    def best_fit(n):
+        fits = [w for w in range(ANGEL_MAX_CONN) if load[w] + n <= ANGEL_PER_CONN]
+        return min(fits, key=lambda w: ANGEL_PER_CONN - load[w] - n) if fits else None
+
+    for root, idxs in sorted(groups.items(), key=lambda kv: (-sum(size(BUCKET_SPECS[i]) for i in kv[1]), kv[0])):
+        tot = sum(size(BUCKET_SPECS[i]) for i in idxs)
+        w = best_fit(tot)
+        if w is not None:                                     # whole root on one websocket
+            for i in idxs:
+                place[i] = w
+            load[w] += tot
+        else:                                                 # root too big (NIFTY): split by bucket
+            for i in sorted(idxs, key=lambda i: (BUCKET_SPECS[i]["prio"], i)):
+                w = best_fit(size(BUCKET_SPECS[i]))
+                if w is None:
+                    dropped.append(i)
+                    continue
+                place[i] = w
+                load[w] += size(BUCKET_SPECS[i])
+
+    keep_specs = []
+    for i, sp in enumerate(BUCKET_SPECS):
+        if i in place:
+            sp["ws"] = place[i] + 1
+            keep_specs.append(sp)
+    if dropped:
+        log(f"WARNING: {len(dropped)} low-priority bucket(s) dropped (3x1000 token cap): "
+            + ", ".join(f"{BUCKET_SPECS[i]['root']} {BUCKET_SPECS[i]['expiry']}" for i in dropped[:8]))
+    BUCKET_SPECS[:] = keep_specs
+    wanted = {k for sp in BUCKET_SPECS for k in sp["instruments"]}
+    for k in list(ALL_KEYS):
+        if k not in wanted:
+            del ALL_KEYS[k]
+    for w in range(ANGEL_MAX_CONN):
+        roots = sorted({sp["root"] for sp in BUCKET_SPECS if sp["ws"] == w + 1})
+        log(f"Layout WS{w + 1}: {load[w]}/{ANGEL_PER_CONN} tokens | {len(roots)} roots | {', '.join(roots[:6])}{' ...' if len(roots) > 6 else ''}")
+
+
+# ==========================================================================
+# 7. LIVE FEED: websockets (subscribe / unsubscribe on the fly) + REST backfill
+# ==========================================================================
+class QuietSmartWS(SmartWebSocketV2):
+    closing = False
+
+    def _on_close(self, wsapp, *args):
+        try:
+            self.on_close(wsapp)
+        except Exception:
+            pass
+
+    def _on_error(self, wsapp, error=None):
+        if self.closing or STOP_EVENT.is_set():
+            return
+        try:
+            self.on_error(error)
+        except Exception:
+            pass
+
+
+def close_sws(sws):
+    for attr, val in (("closing", True), ("RESUBSCRIBE_FLAG", False), ("MAX_RETRY_ATTEMPT", 0)):
+        try:
+            setattr(sws, attr, val)
+        except Exception:
+            pass
+    try:
+        sws.close_connection()
+    except Exception:
+        pass
+
+
+def angel_on_data(*args):
+    try:
+        data = args[-1]
+        if not isinstance(data, dict) or not data.get("token"):
+            return
+        key = f"{data.get('exchange_type')}|{data.get('token')}"
+        now = time.time()
+        with STATE_LOCK:
+            cur = dict(STATE_MEMORY.get(key) or {"ltp": 0.0, "vol": 0.0, "oi": 0.0, "tbq": 0.0, "tsq": 0.0})
+            cur["ltp"] = float(data.get("last_traded_price", 0) or 0) / 100.0
+            m = data.get("subscription_mode")
+            if m in (2, 3):
+                cur["vol"] = float(data.get("volume_trade_for_the_day", 0) or 0)
+                cur["tbq"] = float(data.get("total_buy_quantity", 0) or 0)
+                cur["tsq"] = float(data.get("total_sell_quantity", 0) or 0)
+            if m == 3:
+                cur["oi"] = float(data.get("open_interest", 0) or 0)
+            cur["src"] = "ws"
+            cur["t"] = now
+            STATE_MEMORY[key] = cur
+            TICKS["n"] += 1
+    except Exception:
+        pass
+
+
+def send_sub(sws, keys, action, idx):
+    """action 1 = subscribe, action 0 = unsubscribe (Angel WebSocket 2.0). Chunks of 50 tokens."""
+    by_mode = {}
+    for k in keys:
+        et, tok = str(k).split("|", 1)
+        by_mode.setdefault(ALL_KEYS.get(k, 3), {}).setdefault(int(et), []).append(tok)
+    for mode, by_et in by_mode.items():
+        for et, toks in by_et.items():
+            for i in range(0, len(toks), 50):
+                sws.wsapp.send(json.dumps({
+                    "correlationID": f"rec{idx:03d}", "action": action,
+                    "params": {"mode": mode, "tokenList": [{"exchangeType": et, "tokens": toks[i:i + 50]}]}}))
+                time.sleep(0.08)
+
+
+class Feed:
+    def __init__(self, idx):
+        self.idx = idx
+        self.keys = set()
+        self.sws = None
+        self.alive = False
+        self.closing = False
+        self.last_tick = 0.0
+        self.last_try = 0.0
+
+    def connect(self):
+        if STOP_EVENT.is_set():
+            return
+        self.last_try = time.time()
+        self.closing = False
+        self.alive = False
+        try:
+            sws = QuietSmartWS(CREDS["jwt"], API_KEY, CLIENT_CODE, CREDS["feed_token"], max_retry_attempt=0)
+        except TypeError:
+            sws = QuietSmartWS(CREDS["jwt"], API_KEY, CLIENT_CODE, CREDS["feed_token"])
+        sws.closing = False
+        opened = threading.Event()
+
+        def on_open(*a):
+            self.alive = True
+            opened.set()
+            log(f"WS{self.idx} connected -> subscribing {len(self.keys)} tokens")
+            try:
+                send_sub(sws, list(self.keys), 1, self.idx)
+            except Exception as e:
+                if not (self.closing or STOP_EVENT.is_set()):
+                    log(f"WS{self.idx} subscribe error: {e}")
+
+        def on_error(*a):
+            opened.set()
+            self.alive = False
+            if self.closing or STOP_EVENT.is_set():
+                return
+            msg = " ".join(str(x) for x in a)[:160]
+            log(f"WS{self.idx} error: {msg}" + ("  (429 = all 3 Angel slots busy)" if "429" in msg else ""))
+
+        def on_close(*a):
+            self.alive = False
+            if not (self.closing or STOP_EVENT.is_set()):
+                log(f"WS{self.idx} closed by server/network; supervisor will reconnect.")
+
+        def on_data(*a):
+            self.last_tick = time.time()
+            angel_on_data(*a)
+
+        sws.on_open, sws.on_data, sws.on_close, sws.on_error = on_open, on_data, on_close, on_error
+        sws.on_message = lambda *a: None
+        self.sws = sws
+
+        def run():
+            try:
+                sws.connect()
+            except Exception as e:
+                if not (self.closing or STOP_EVENT.is_set()):
+                    on_error(e)
+
+        threading.Thread(target=run, daemon=True, name=f"ws-{self.idx}").start()
+        opened.wait(15)
+
+    def close(self):
+        self.closing = True
+        self.alive = False
+        if self.sws is not None:
+            close_sws(self.sws)
+
+    def reconnect(self):
+        log(f"WS{self.idx} reconnecting...")
+        self.close()
+        time.sleep(2)
+        self.connect()
+
+    def add(self, keys):
+        room = ANGEL_PER_CONN - len(self.keys)
+        keys = list(keys)[:max(0, room)]                   # never exceed 1000 per websocket
+        self.keys |= set(keys)
+        if self.alive and keys:
+            send_sub(self.sws, keys, 1, self.idx)
+
+    def drop(self, keys):
+        keys = list(keys)
+        if self.alive and keys:
+            send_sub(self.sws, keys, 0, self.idx)
+        self.keys -= set(keys)
+
+
+def supervisor():
+    while not STOP_EVENT.wait(5):
+        if not RECORDING.is_set():
+            continue
+        for f in FEEDS:
+            stale = bool(f.last_tick) and market_open() and time.time() - f.last_tick > 120
+            if (not f.alive or stale) and not f.closing and time.time() - f.last_try > 20:
+                try:
+                    f.reconnect()
+                except Exception as e:
+                    log(f"WS{f.idx} reconnect failed: {e}")
+
+
+_NET = {}
+
+
+def angel_net_headers():
+    if not _NET:
+        import socket, uuid
+        local = "127.0.0.1"
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            local = s.getsockname()[0]
+            s.close()
+        except Exception:
+            pass
+        pub = local
+        try:
+            pub = requests.get("https://api.ipify.org", timeout=5).text.strip() or local
+        except Exception:
+            pass
+        mac = ":".join(f"{(uuid.getnode() >> i) & 0xff:02x}" for i in range(40, -1, -8))
+        _NET.update(local=local, pub=pub, mac=mac)
+    return _NET
+
+
+EXCH_NAME = {1: "NSE", 2: "NFO", 3: "BSE", 4: "BFO"}
+EXCH_ET = {v: k for k, v in EXCH_NAME.items()}
+
+
+def rest_fill(keys, only_missing=True):
+    """REST FULL quotes (50 per call, ~1/sec) for tokens that have no tick yet (illiquid strikes etc.)."""
+    n = angel_net_headers()
+    hdr = {"X-PrivateKey": API_KEY, "Accept": "application/json", "X-SourceID": "WEB",
+           "X-ClientLocalIP": n["local"], "X-ClientPublicIP": n["pub"], "X-MACAddress": n["mac"],
+           "X-UserType": "USER", "Authorization": f"Bearer {CREDS['jwt']}", "Content-Type": "application/json"}
+    with STATE_LOCK:
+        targets = [k for k in keys if not only_missing or k not in STATE_MEMORY]
+    for i in range(0, len(targets), 50):
+        if STOP_EVENT.is_set():
+            return
+        by = {}
+        for k in targets[i:i + 50]:
+            et, tok = k.split("|", 1)
+            by.setdefault(EXCH_NAME[int(et)], []).append(tok)
+        try:
+            r = requests.post(ANGEL_QUOTE_URL, headers=hdr, json={"mode": "FULL", "exchangeTokens": by}, timeout=15)
+            if r.status_code != 200:
+                STOP_EVENT.wait(2.0 if r.status_code == 429 else 1.2)
+                continue
+            j = r.json()
+            if j.get("status") is False:
+                STOP_EVENT.wait(1.5)
+                continue
+            now = time.time()
+            with STATE_LOCK:
+                for v in (j.get("data") or {}).get("fetched") or []:
+                    et = EXCH_ET.get(str(v.get("exchange", "")).upper())
+                    tk = str(v.get("symbolToken", "") or "")
+                    if et and tk:
+                        key = f"{et}|{tk}"
+                        prev = STATE_MEMORY.get(key)
+                        if prev and prev.get("src") == "ws":
+                            continue
+                        STATE_MEMORY[key] = {"ltp": float(v.get("ltp") or 0), "vol": float(v.get("tradeVolume") or 0),
+                                             "oi": float(v.get("opnInterest") or 0), "tbq": float(v.get("totBuyQuan") or 0),
+                                             "tsq": float(v.get("totSellQuan") or 0), "src": "rest", "t": now}
+        except Exception:
+            pass
+        STOP_EVENT.wait(1.15)
+
+
+# ==========================================================================
+# 8. ATM RE-CENTRING  (every 5 min, moves only when ATM drifted > threshold)
+# ==========================================================================
+def rebalance():
+    adds, drops, projected = {}, {}, {f.idx: len(f.keys) for f in FEEDS}
+    for sp in BUCKET_SPECS:
+        om = sp.get("opt")
+        if not om or not om.get("spot_key"):
+            continue
+        with STATE_LOCK:
+            spot = float((STATE_MEMORY.get(om["spot_key"]) or {}).get("ltp", 0.0))
+        if spot <= 0:
+            continue
+        ks = om["ks"]
+        new_c = nearest_idx(ks, spot)
+        if abs(new_c - om["centre"]) <= REBAL_THRESHOLD:
+            continue
+        lo, hi = max(0, new_c - om["half"]), min(len(ks), new_c + om["half"] + 1)
+        new_insts = {ok: osym for k in ks[lo:hi] for ok, osym in om["strikes"][k]}
+        old = sp["instruments"]
+        add = [k for k in new_insts if k not in old]
+        drop = [k for k in old if k not in new_insts]
+        ws = sp["ws"]
+        if projected[ws] - len(drop) + len(add) > ANGEL_PER_CONN:
+            log(f"Rebalance skipped for {sp['root']} {sp['expiry']}: would exceed {ANGEL_PER_CONN} tokens on WS{ws}")
+            continue
+        projected[ws] += len(add) - len(drop)
+        log(f"Re-centre {sp['root']} {sp['expiry']}: ATM strike {ks[om['centre']]:g} -> {ks[new_c]:g} "
+            f"(spot {spot:g}) | +{len(add)}/-{len(drop)} tokens on WS{ws}")
+        sp["instruments"] = new_insts
+        om["centre"] = new_c
+        adds.setdefault(ws, []).extend(add)
+        drops.setdefault(ws, []).extend(drop)
+    if not adds and not drops:
+        return
+    by_idx = {f.idx: f for f in FEEDS}
+    for ws, dk in drops.items():                           # unsubscribe first -> count never exceeds the cap
+        by_idx[ws].drop(dk)
+        for k in dk:
+            ALL_KEYS.pop(k, None)
+    time.sleep(0.3)
+    new_keys = []
+    for ws, ak in adds.items():
+        for k in ak:
+            ALL_KEYS[k] = 3
+        by_idx[ws].add(ak)
+        new_keys += ak
+    if new_keys:
+        threading.Thread(target=rest_fill, args=(new_keys,), daemon=True).start()
+
+
+# ==========================================================================
+# 9. RECORDING: 6 samples per minute (every 10 s) -> exact SQL per websocket
+# ==========================================================================
+def sample(slot_storage, slot):
+    with STATE_LOCK:
+        for f in FEEDS:
+            for k in f.keys:
+                st = STATE_MEMORY.get(k)
+                if st:
+                    d = slot_storage.get(k)
+                    if d is None:
+                        d = slot_storage[k] = {"p": [None] * 6, "v": [None] * 6, "o": [None] * 6, "b": [None] * 6, "s": [None] * 6}
+                    d["p"][slot], d["v"][slot], d["o"][slot], d["b"][slot], d["s"][slot] = st["ltp"], st["vol"], st["oi"], st["tbq"], st["tsq"]
+
+
+def sql_line(root, exch, expiry, minute, data_json):
+    esc = lambda s: str(s).replace("'", "''")
+    return (f"INSERT INTO public.{TABLE_MAIN} (root, exchange, expiry, minute, data) "
+            f"VALUES ('{esc(root)}', '{esc(exch)}', '{esc(expiry)}', '{minute}', '{esc(data_json)}'::jsonb) "
+            f"ON CONFLICT (root, exchange, expiry, minute) DO UPDATE SET data = EXCLUDED.data;")
+
+
+def build_sql(minute_label, slot_storage):
+    out, n = {}, 0
+    for sp in BUCKET_SPECS:
+        subset, has = {}, False
+        for key, sym in sp["instruments"].items():
+            st = slot_storage.get(key)
+            if st:
+                subset[sym] = st
+                if any(x is not None for x in st["p"]):
+                    has = True
+        if has:
+            out.setdefault(sp["ws"], []).append(
+                sql_line(sp["root"], sp["exchange"], sp["expiry"], minute_label, json.dumps(subset, separators=(",", ":"))))
+            n += 1
+    return out, n
+
+
+BUF = {}                  # ws -> [sql lines]
+BUF_RANGE = {"start": None, "end": None}
+
+
+def flush_batch(date_str):
+    if not BUF_RANGE["start"]:
+        return
+    s, e = BUF_RANGE["start"], BUF_RANGE["end"]
+    files = []
+    for ws in sorted(BUF):
+        lines = BUF[ws]
+        if not lines:
+            continue
+        text = f"-- ws={ws} date={date_str} minutes={s}..{e} rows={len(lines)}\n" + "\n".join(lines) + "\n"
+        data = text.encode("utf-8")
+        path = f"data/{date_str}/ws{ws}/{s}-{e}.sql"
+        if GZIP_UPLOAD:
+            data, path = gzip.compress(data), path + ".gz"
+        local = os.path.join(OUT_DIR, path)
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        with open(local, "wb") as f:
+            f.write(data)
+        files.append((path, data))
+    BUF.clear()
+    BUF_RANGE["start"] = BUF_RANGE["end"] = None
+    if files and hf_enabled():
+        UPLOAD_Q.put((files, f"{date_str} {s}-{e} ({len(files)} ws files)"))
+
+
+def record_minute(m):
+    slot_storage = {}
+    for slot in range(6):
+        t = m + timedelta(seconds=10 * slot)
+        if not wait_until(t):
+            return None
+        if (now_ist() - t).total_seconds() > 6:            # started late: leave this slot empty
+            continue
+        sample(slot_storage, slot)
+    return slot_storage
+
+
+def record_loop():
+    (fh, fm), (lh, lm) = WINDOWS[SESSION]
+    first_dt, last_dt = at(fh, fm), at(lh, lm)
+    m = max(first_dt, now_ist().replace(second=0, microsecond=0))
+    if m > last_dt:
+        log("Recording window already over; nothing to do.")
+        return
+    date_str = m.strftime("%Y-%m-%d")
+    log(f"Recording {m:%H:%M} -> {last_dt:%H:%M} ({SESSION}).")
+    RECORDING.set()
+    base_ticks = TICKS["n"]          # subscribe snapshots arrive even on holidays; only NEW ticks prove a live market
+    first = True
+    while m <= last_dt and not STOP_EVENT.is_set():
+        slot_storage = record_minute(m)
+        if slot_storage is None:
+            break
+        label = m.strftime("%Y-%m-%d %H:%M:00")
+        by_ws, n = build_sql(label, slot_storage)
+        for ws, lines in by_ws.items():
+            BUF.setdefault(ws, []).extend(lines)
+        if BUF_RANGE["start"] is None:
+            BUF_RANGE["start"] = m.strftime("%H%M")
+        BUF_RANGE["end"] = m.strftime("%H%M")
+        log(f"minute {m:%H:%M} saved: {n} bucket rows | ticks so far {TICKS['n']}")
+        is_last = m == last_dt
+
+        if (SESSION == "morning" and m.hour == 9 and m.minute == 19 and TICKS["n"] == base_ticks
+                and FEEDS and all(f.alive for f in FEEDS)):
+            log("No new ticks between 09:14 and 09:19 -> market holiday. Writing holiday marker and exiting.")
+            BUF.clear()
+            if hf_enabled():
+                try:
+                    hf_put_bytes(f"_handoff/{date_str}.holiday", b"holiday", f"{date_str} holiday")
+                except Exception:
+                    pass
+            return
+
+        if is_last and SESSION == "morning":
+            # hand-off: free the 3 Angel slots FIRST, then tell the afternoon runner
+            for f in FEEDS:
+                f.close()
+            log("Morning window finished: websockets closed.")
+            if hf_enabled():
+                try:
+                    hf_put_bytes(f"_handoff/{date_str}.released", b"released", f"{date_str} morning released")
+                    log("Hand-off marker written.")
+                except Exception as e:
+                    log(f"Hand-off marker failed ({e}); afternoon runner will start at its deadline.")
+
+        if (m.minute % BATCH_MIN) == (BATCH_MIN - 1) or is_last:
+            flush_batch(date_str)
+
+        if not is_last and (first or m.minute % 5 == 4):
+            try:
+                rebalance()
+            except Exception as e:
+                log(f"rebalance error: {e}")
+        first = False
+        m += timedelta(minutes=1)
+    flush_batch(date_str)
+
+
+# ==========================================================================
+# 10. MAIN
+# ==========================================================================
+def wait_for_handoff(date_str):
+    deadline = at(*HANDOFF_DEADLINE)
+    log("Afternoon: waiting for the morning runner to release the websockets...")
+    while not STOP_EVENT.is_set() and now_ist() < deadline:
+        if hf_exists(f"_handoff/{date_str}.released"):
+            log("Hand-off marker found.")
+            return
+        STOP_EVENT.wait(2)
+    log("Hand-off deadline reached; continuing anyway.")
+
+
+def shutdown():
+    STOP_EVENT.set()
+    for f in FEEDS:
+        f.close()
+    if hf_enabled():
+        UPLOAD_Q.put(None)
+        t = threading.current_thread()
+        deadline = time.time() + 240
+        while UPLOAD_Q.unfinished_tasks and time.time() < deadline:
+            time.sleep(1)
+    log("Stopped cleanly.")
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *a: STOP_EVENT.set())
+    signal.signal(signal.SIGINT, lambda *a: STOP_EVENT.set())
+    if SESSION not in WINDOWS:
+        sys.exit(f"SESSION must be one of {list(WINDOWS)}")
+    missing = [n for n, v in (("ANGEL_API_KEY", API_KEY), ("ANGEL_CLIENT_CODE", CLIENT_CODE), ("ANGEL_PIN", PIN),
+                              ("ANGEL_TOTP_SECRET", TOTP_SECRET)) if not v]
+    if SESSION != "check":
+        missing += [n for n, v in (("HF_TOKEN", HF_TOKEN), ("HF_REPO_ID", HF_REPO_ID)) if not v]
+    if missing:
+        sys.exit(f"Missing secrets/variables: {', '.join(missing)}")
+
+    today = now_ist().strftime("%Y-%m-%d")
+    if SESSION != "check" and (now_ist().weekday() >= 5 or today in HOLIDAYS):
+        log(f"{today} is a weekend/holiday. Nothing to record.")
+        return
+    if hf_enabled():
+        hf_api().create_repo(repo_id=HF_REPO_ID, repo_type="dataset", private=False, exist_ok=True)
+        threading.Thread(target=uploader, daemon=True, name="uploader").start()
+        if SESSION == "afternoon" and hf_exists(f"_handoff/{today}.holiday"):
+            log("Morning runner flagged a holiday. Exiting.")
+            UPLOAD_Q.put(None)
+            return
+
+    try:
+        build_universe()
+        assign_ws()
+        if SESSION == "afternoon":
+            wait_for_handoff(today)
+        CREDS.update(angel_login())
+        for w in range(1, ANGEL_MAX_CONN + 1):
+            keys = {k for sp in BUCKET_SPECS if sp["ws"] == w for k in sp["instruments"]}
+            if keys:
+                f = Feed(w)
+                f.keys = keys
+                FEEDS.append(f)
+        for f in FEEDS:
+            if STOP_EVENT.is_set():
+                break
+            f.connect()
+        threading.Thread(target=supervisor, daemon=True, name="supervisor").start()
+        threading.Thread(target=rest_fill, args=(sorted(ALL_KEYS),), daemon=True, name="rest").start()
+
+        if SESSION == "check":
+            time.sleep(30)
+            with STATE_LOCK:
+                n_ws = sum(1 for v in STATE_MEMORY.values() if v.get("src") == "ws")
+            log(f"CHECK DONE: feeds={len(FEEDS)} alive={[f.alive for f in FEEDS]} ws-ticking tokens={n_ws} total ticks={TICKS['n']}")
+            return
+        wait_until(at(*WINDOWS[SESSION][0]) - timedelta(seconds=1))
+        record_loop()
+    finally:
+        shutdown()
+
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+    main()
