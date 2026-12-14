@@ -312,6 +312,10 @@ def save_dated_constituents(groups, source, index_weights):
         path = f"constituents/{day}.json"
         if SESSION != "morning" and hf_exists(path):
             return
+        for idx_name in ("NIFTY50", "BANKNIFTY", "SENSEX"):
+            if not any(TV_RAW.get(s, {}).get("ffmc") for s in groups[idx_name]):
+                log(f"No TradingView data for {idx_name}; {path} not written (avoids fake equal weights).")
+                return
         snap = {"date": day, "source": source}
         for idx_name in ("NIFTY50", "BANKNIFTY", "SENSEX"):
             snap[idx_name] = [{"symbol": s, "weight_pct": round(w, 4), **TV_RAW.get(s, {})}
@@ -321,6 +325,63 @@ def save_dated_constituents(groups, source, index_weights):
         log(f"Saved {path}")
     except Exception as e:
         log(f"Date-wise constituents save failed: {str(e)[:120]}")
+
+
+def hf_get_json_retry(path, n=3):
+    for i in range(n):
+        data = hf_get_json(path)
+        if data:
+            return data
+        if i < n - 1:
+            time.sleep(3)
+    return None
+
+
+def load_tv(symbols):
+    """TradingView with self-heal: live values first, last good values (_cache/tv_data.json) for anything missing.
+    Never raises, so a TradingView problem cannot stop the recorder."""
+    def fetch():
+        res = fetch_tv_data(symbols)
+        if not any(res[1].values()):
+            raise RuntimeError("TradingView returned no stock data")
+        return res
+
+    try:
+        spots, ffmc, idx_spots = retry(fetch)
+    except Exception as e:
+        log(f"TradingView failed ({str(e)[:100]}); using last good data.")
+        spots, ffmc, idx_spots = {}, {}, {}
+        TV_RAW.clear()
+    today = now_ist().strftime("%Y-%m-%d")
+    for row in TV_RAW.values():
+        row["tv_date"] = today
+
+    old = (hf_get_json_retry("_cache/tv_data.json") if hf_enabled() else None) or {}
+    filled = 0
+    for s in symbols:
+        if ffmc.get(s, 0.0) > 0 and spots.get(s, 0.0) > 0:
+            continue
+        row = old.get("raw", {}).get(s)
+        if row and old.get("spots", {}).get(s):
+            TV_RAW[s], ffmc[s], spots[s] = row, row["ffmc"], old["spots"][s]
+            filled += 1
+    for name, value in old.get("idx_spots", {}).items():
+        if not idx_spots.get(name):
+            idx_spots[name] = value
+    if filled:
+        log(f"Used last good TradingView data for {filled} stock(s).")
+    missing = [s for s in symbols if not ffmc.get(s)]
+    if missing:
+        log(f"WARNING: no TradingView data (live or cached) for {len(missing)} stock(s): {', '.join(missing[:8])}")
+
+    if hf_enabled() and TV_RAW:
+        try:
+            cache = {"spots": {**old.get("spots", {}), **spots}, "idx_spots": idx_spots,
+                     "raw": {**old.get("raw", {}), **TV_RAW}}
+            hf_put_bytes("_cache/tv_data.json", json.dumps(cache).encode(), "cache tradingview data")
+        except Exception as e:
+            log(f"TradingView cache save failed: {str(e)[:100]}")
+    return spots, ffmc, idx_spots
 
 
 def build_universe():
@@ -351,7 +412,7 @@ def build_universe():
                 pass
     except Exception as e:
         log(f"Live constituents failed ({str(e)[:100]}); trying HF cache...")
-        groups = hf_get_json("_cache/constituents.json") if hf_enabled() else None
+        groups = hf_get_json_retry("_cache/constituents.json") if hf_enabled() else None
         groups_source = "cache"
         if not groups:
             raise
@@ -359,7 +420,7 @@ def build_universe():
     all_syms = sorted(set(n50) | set(bnk) | set(sx))
     log(f"Constituents: NIFTY50={len(n50)} BANKNIFTY={len(bnk)} SENSEX={len(sx)} unique={len(all_syms)}")
 
-    spots_map, ffmc_map, idx_spots = retry(lambda: fetch_tv_data(all_syms))
+    spots_map, ffmc_map, idx_spots = load_tv(all_syms)
 
     def index_weights(syms):
         tot = sum(ffmc_map.get(s, 0.0) for s in syms)
