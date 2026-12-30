@@ -1,0 +1,41 @@
+# Put this file at:  .github/workflows/r2.yml
+# Run by hand only: copies recorded days from Hugging Face to Cloudflare R2. No Angel login.
+name: r2-publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'YYYY-MM-DD, or "all" for every recorded day, or empty for unfinished recent days'
+        default: ""
+        type: string
+
+concurrency:
+  group: r2-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install R2 tools
+        run: pip install boto3 huggingface_hub
+
+      - name: Publish to R2
+        env:
+          TZ: Asia/Kolkata
+          R2_DATE: ${{ github.event.inputs.date }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ vars.HF_REPO_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python -u r2.py full

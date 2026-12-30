@@ -25,6 +25,27 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # R2 live copy: a separate program in the background. The recorder does not wait for it.
+      - name: Start R2 live copy
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          TZ: Asia/Kolkata
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ vars.HF_REPO_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          rm -f /tmp/r2.stop
+          nohup bash -c '
+            python -m venv /tmp/r2venv && /tmp/r2venv/bin/pip install -q boto3 huggingface_hub || exit 0
+            until nice -n 10 /tmp/r2venv/bin/python -u r2.py live; do
+              [ -f /tmp/r2.stop ] && break
+              sleep 30
+            done' > /tmp/r2-live.log 2>&1 &
+
       - name: Run recorder
         env:
           SESSION: afternoon
@@ -46,3 +67,39 @@ jobs:
           path: out/
           retention-days: 3
           if-no-files-found: ignore
+
+      - name: Finish R2 live copy
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          touch /tmp/r2.stop
+          for i in $(seq 60); do pgrep -f "r2.py live" > /dev/null || break; sleep 5; done
+          cat /tmp/r2-live.log 2>/dev/null || true
+
+  # Separate job on its own machine: whatever happens here, the recording above is already done.
+  r2-full-day:
+    needs: record
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install R2 tools
+        run: pip install boto3 huggingface_hub
+
+      - name: Save the full day to R2
+        env:
+          TZ: Asia/Kolkata
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: ${{ vars.HF_REPO_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python -u r2.py full
